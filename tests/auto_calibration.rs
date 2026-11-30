@@ -1525,3 +1525,206 @@ fn distorted_detector_image_auto_calibrate_and_refine_recover_true_poni() {
         Err(dioptrin::calibration::AutoCalibrateError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn auto_calibrate_image_extreme_tilt_variants() {
+    let cal = Calibrant::from_d_file("test_data/calibrants/CeO2.D").expect("load CeO2");
+
+    // 1. 75° horizontal tilt (Varex-like hyperbolic rings, PONI far from peak centroid).
+    let mut poni_75 = Poni::new();
+    poni_75.pixel1 = 3.0e-4;
+    poni_75.pixel2 = 3.0e-4;
+    poni_75.distance = 0.171;
+    poni_75.poni1 = 220.0 * poni_75.pixel1;
+    poni_75.poni2 = 180.0 * poni_75.pixel2;
+    poni_75.rot1 = -74.5_f64.to_radians();
+    poni_75.rot2 = -0.4_f64.to_radians();
+    poni_75.wavelength = 5.1337e-11;
+
+    // 2. 70° vertical tilt (tilted around X axis: rot2 = +70°).
+    let mut poni_vert = Poni::new();
+    poni_vert.pixel1 = 3.0e-4;
+    poni_vert.pixel2 = 3.0e-4;
+    poni_vert.distance = 0.16;
+    poni_vert.poni1 = 150.0 * poni_vert.pixel1;
+    poni_vert.poni2 = 420.0 * poni_vert.pixel2;
+    poni_vert.rot1 = 0.8_f64.to_radians();
+    poni_vert.rot2 = 70.0_f64.to_radians();
+    poni_vert.wavelength = 5.0e-11;
+
+    // 3. 78° diagonal tilt with BOTH |rot1| > 60° and |rot2| > 60°
+    //    (cannot be accepted by the ±45° / 60°-capped step-4 grid fallback).
+    let alpha = 78.0_f64.to_radians();
+    let psi = 25.0_f64.to_radians();
+    let mut poni_diag = Poni::new();
+    poni_diag.pixel1 = 3.0e-4;
+    poni_diag.pixel2 = 3.0e-4;
+    poni_diag.distance = 0.16;
+    poni_diag.poni1 = 220.0 * poni_diag.pixel1;
+    poni_diag.poni2 = 240.0 * poni_diag.pixel2;
+    poni_diag.rot2 = (alpha.sin() * psi.cos()).asin();
+    poni_diag.rot1 = (-alpha.sin() * psi.sin()).atan2(alpha.cos());
+    poni_diag.wavelength = 5.0e-11;
+    assert!(poni_diag.rot1.abs() > 60.0_f64.to_radians());
+    assert!(poni_diag.rot2.abs() > 60.0_f64.to_radians());
+
+    // 4. 68° tilt with non-square pixels (pixel1 != pixel2).
+    let mut poni_nonsq = Poni::new();
+    poni_nonsq.pixel1 = 2.4e-4;
+    poni_nonsq.pixel2 = 3.6e-4;
+    poni_nonsq.distance = 0.165;
+    poni_nonsq.poni1 = 280.0 * poni_nonsq.pixel1;
+    poni_nonsq.poni2 = 160.0 * poni_nonsq.pixel2;
+    poni_nonsq.rot1 = -68.0_f64.to_radians();
+    poni_nonsq.rot2 = 2.0_f64.to_radians();
+    poni_nonsq.wavelength = 5.0e-11;
+
+    let cases: [(&str, Poni, usize, usize, u64); 4] = [
+        ("extreme_75deg_horiz", poni_75.clone(), 1024, 1024, 7316),
+        ("extreme_70deg_vert", poni_vert, 1024, 1024, 7317),
+        ("extreme_78deg_diag", poni_diag, 1024, 1024, 7318),
+        ("extreme_68deg_nonsquare", poni_nonsq, 1024, 800, 7319),
+    ];
+
+    for (label, truth, dim1, dim2, seed) in cases {
+        let img = render_synthetic(
+            &truth,
+            &cal,
+            &SynthSpec {
+                dim1,
+                dim2,
+                ring_sigma_rad: 1.5e-3,
+                baseline: 5.0,
+                noise_amp: 1.0,
+                spots_per_ring: None,
+                n_outliers: 40,
+                seed,
+            },
+        );
+        let opts = AutoCalibrateImageOptions::default();
+        let mut used_extreme_path = false;
+        let (res, diag) = dioptrin::calibration::auto_calibrate_image_with_progress(
+            &img,
+            dim1,
+            dim2,
+            None,
+            &cal,
+            truth.wavelength,
+            truth.pixel1,
+            truth.pixel2,
+            &opts,
+            |p| {
+                if p.message.contains("Verified extreme-tilt fit") {
+                    used_extreme_path = true;
+                }
+                true
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label}: blind auto-calibration failed: {e:?}"));
+
+        assert!(
+            used_extreme_path,
+            "{label}: expected extreme-tilt fallback path to be exercised"
+        );
+        assert!(
+            res.rms_rad < 8e-4,
+            "{label}: RMS too high: {:e}",
+            res.rms_rad
+        );
+        assert!(
+            diag.n_identified_ellipses >= 8,
+            "{label}: expected >= 8 rings, got {}",
+            diag.n_identified_ellipses
+        );
+        assert_poni_close(label, &res.poni, &truth, 1.5e-2, 4.0, 8e-3);
+    }
+
+    // Negative rejection checks: extreme-tilt fallback must NOT accept wrong
+    // calibrant, wrong wavelength, or random spots on a large detector.
+    let lab6 = Calibrant::from_d_file("test_data/calibrants/LaB6_SRM660b.D").expect("load LaB6");
+    let lab6_75_img = render_synthetic(
+        &poni_75,
+        &lab6,
+        &SynthSpec {
+            dim1: 1024,
+            dim2: 1024,
+            ring_sigma_rad: 1.5e-3,
+            baseline: 5.0,
+            noise_amp: 1.0,
+            spots_per_ring: None,
+            n_outliers: 20,
+            seed: 7320,
+        },
+    );
+    let opts = AutoCalibrateImageOptions::default();
+    assert!(
+        auto_calibrate_image(
+            &lab6_75_img,
+            1024,
+            1024,
+            &cal,
+            poni_75.wavelength,
+            poni_75.pixel1,
+            poni_75.pixel2,
+            &opts,
+        )
+        .is_err(),
+        "LaB6 extreme-tilt image calibrated as CeO2 should be rejected"
+    );
+
+    let ceo2_75_img = render_synthetic(
+        &poni_75,
+        &cal,
+        &SynthSpec {
+            dim1: 1024,
+            dim2: 1024,
+            ring_sigma_rad: 1.5e-3,
+            baseline: 5.0,
+            noise_amp: 1.0,
+            spots_per_ring: None,
+            n_outliers: 20,
+            seed: 7321,
+        },
+    );
+    assert!(
+        auto_calibrate_image(
+            &ceo2_75_img,
+            1024,
+            1024,
+            &cal,
+            poni_75.wavelength * 1.6,
+            poni_75.pixel1,
+            poni_75.pixel2,
+            &opts,
+        )
+        .is_err(),
+        "CeO2 extreme-tilt image with 1.6x wrong wavelength should be rejected"
+    );
+
+    let mut rng = 7322u64;
+    let mut random_spots: Vec<f64> = (0..1024 * 1024).map(|_| 5.0 + rand_f64(&mut rng)).collect();
+    for _ in 0..800 {
+        let r = (rand_f64(&mut rng) * 1020.0) as usize + 2;
+        let c = (rand_f64(&mut rng) * 1020.0) as usize + 2;
+        for dr in -1isize..=1 {
+            for dc in -1isize..=1 {
+                let idx = (r as isize + dr) as usize * 1024 + (c as isize + dc) as usize;
+                random_spots[idx] += 80.0;
+            }
+        }
+    }
+    assert!(
+        auto_calibrate_image(
+            &random_spots,
+            1024,
+            1024,
+            &cal,
+            poni_75.wavelength,
+            poni_75.pixel1,
+            poni_75.pixel2,
+            &opts,
+        )
+        .is_err(),
+        "Random spots on 1024x1024 detector should be rejected"
+    );
+}

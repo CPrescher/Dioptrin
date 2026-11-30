@@ -730,6 +730,503 @@ pub(crate) fn grid_search_top_k_beam_centered(
     )
 }
 
+/// Detect the top reflection-symmetry axes of a tilted diffraction peak set in
+/// isotropic metric detector coordinates `(m1, m2) = ((d1 + 0.5) * pixel1, (d2 + 0.5) * pixel2)`.
+///
+/// Every Debye–Scherrer conic section (ellipse, parabola, or hyperbola) on a
+/// flat tilted detector is mirror-symmetric across the line formed by
+/// intersecting the detector plane with the plane containing the incident beam
+/// and the detector normal. Both the PONI and the direct beam lie on this line.
+///
+/// Returns up to `max_axes` distinct axes `(theta_rad, s_m)` ordered best-first,
+/// where the line satisfies `m1 * cos(theta) + m2 * sin(theta) = s_m`.
+fn find_symmetry_axes(
+    peaks: &[(f64, f64)],
+    dim1: usize,
+    dim2: usize,
+    pixel1: f64,
+    pixel2: f64,
+    max_axes: usize,
+) -> Vec<(f64, f64)> {
+    if peaks.len() < 30 || dim1 == 0 || dim2 == 0 || max_axes == 0 {
+        return Vec::new();
+    }
+
+    let h_m = dim1 as f64 * pixel1;
+    let w_m = dim2 as f64 * pixel2;
+    let max_span_m = h_m.max(w_m);
+    if !max_span_m.is_finite() || max_span_m <= 0.0 {
+        return Vec::new();
+    }
+
+    const GRID_MAX: usize = 160;
+    let scale = GRID_MAX as f64 / max_span_m;
+    let gh = ((h_m * scale).ceil() as usize).clamp(16, GRID_MAX);
+    let gw = ((w_m * scale).ceil() as usize).clamp(16, GRID_MAX);
+
+    // Subsample up to 2500 peaks in scaled metric coordinates.
+    let step = peaks.len().div_ceil(2500);
+    let pts: Vec<(f64, f64)> = peaks
+        .iter()
+        .step_by(step)
+        .map(|&(d1, d2)| ((d1 + 0.5) * pixel1 * scale, (d2 + 0.5) * pixel2 * scale))
+        .collect();
+
+    // Splat into a 2D density grid and apply a light separable Gaussian blur (sigma = 1.2 cells).
+    let mut raw = vec![0.0_f64; gh * gw];
+    for &(y, x) in &pts {
+        let yi = (y.floor() as isize).clamp(0, gh as isize - 1) as usize;
+        let xi = (x.floor() as isize).clamp(0, gw as isize - 1) as usize;
+        let cell = &mut raw[yi * gw + xi];
+        *cell = (*cell + 1.0).min(3.0);
+    }
+
+    // Separable Gaussian kernel, radius = 4, sigma = 1.2
+    const KRAD: usize = 4;
+    let mut kernel = [0.0_f64; 2 * KRAD + 1];
+    let sigma = 1.2_f64;
+    let mut ksum = 0.0;
+    for (idx, kv) in kernel.iter_mut().enumerate() {
+        let d = idx as f64 - KRAD as f64;
+        let v = (-0.5 * (d / sigma).powi(2)).exp();
+        *kv = v;
+        ksum += v;
+    }
+    for kv in &mut kernel {
+        *kv /= ksum;
+    }
+
+    let mut tmp = vec![0.0_f64; gh * gw];
+    for r in 0..gh {
+        let row = &raw[r * gw..(r + 1) * gw];
+        let out = &mut tmp[r * gw..(r + 1) * gw];
+        for (c, dst) in out.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let cc =
+                    (c as isize + ki as isize - KRAD as isize).clamp(0, gw as isize - 1) as usize;
+                acc += row[cc] * kv;
+            }
+            *dst = acc;
+        }
+    }
+    let mut blurred = vec![0.0_f32; gh * gw];
+    let mut max_val = 0.0_f64;
+    for r in 0..gh {
+        for c in 0..gw {
+            let mut acc = 0.0;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let rr =
+                    (r as isize + ki as isize - KRAD as isize).clamp(0, gh as isize - 1) as usize;
+                acc += tmp[rr * gw + c] * kv;
+            }
+            if acc > max_val {
+                max_val = acc;
+            }
+            blurred[r * gw + c] = acc as f32;
+        }
+    }
+    if max_val <= 1e-12 {
+        return Vec::new();
+    }
+    let inv_max = (1.0 / max_val) as f32;
+    for v in &mut blurred {
+        *v *= inv_max;
+    }
+
+    let min_overlap = (pts.len() / 12).max(40);
+    let score_line = |theta: f64, s_grid: f64| -> f64 {
+        let (st, ct) = theta.sin_cos();
+        let mut sum = 0.0_f64;
+        let mut n_in = 0usize;
+        for &(y, x) in &pts {
+            let d = y * ct + x * st - s_grid;
+            // Skip points lying right on the candidate axis: they reflect onto
+            // themselves regardless of symmetry, which would bias lines that
+            // merely run along a dense hyperbola branch.
+            if d.abs() < 2.0 {
+                continue;
+            }
+            let ry = (y - 2.0 * d * ct).floor() as isize;
+            let rx = (x - 2.0 * d * st).floor() as isize;
+            if ry >= 0 && ry < gh as isize && rx >= 0 && rx < gw as isize {
+                sum += blurred[ry as usize * gw + rx as usize] as f64;
+                n_in += 1;
+            }
+        }
+        if n_in < min_overlap {
+            return 0.0;
+        }
+        let mean = sum / n_in as f64;
+        mean * (n_in as f64).powf(0.25)
+    };
+
+    // Coarse scan: 60 angles in [0, pi) x 60 offsets across the peak projection span.
+    let n_angles = 60usize;
+    let n_offsets = 60usize;
+    let mut coarse: Vec<(f64, f64, f64)> = (0..n_angles)
+        .into_par_iter()
+        .flat_map(|ai| {
+            let theta = std::f64::consts::PI * (ai as f64) / (n_angles as f64);
+            let (st, ct) = theta.sin_cos();
+            let mut pmin = f64::INFINITY;
+            let mut pmax = f64::NEG_INFINITY;
+            for &(y, x) in &pts {
+                let p = y * ct + x * st;
+                if p < pmin {
+                    pmin = p;
+                }
+                if p > pmax {
+                    pmax = p;
+                }
+            }
+            let margin = 0.05 * (pmax - pmin);
+            let lo = pmin + margin;
+            let hi = pmax - margin;
+            if hi <= lo {
+                return Vec::new();
+            }
+            let mut local = Vec::with_capacity(n_offsets);
+            for oi in 0..n_offsets {
+                let s_g = lo + (hi - lo) * (oi as f64) / ((n_offsets - 1) as f64);
+                let sc = score_line(theta, s_g);
+                if sc > 0.0 {
+                    local.push((sc, theta, s_g));
+                }
+            }
+            local
+        })
+        .collect();
+
+    coarse.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    // Deduplicate distinct symmetry axes: reject candidates within 12° AND
+    // within 8% of the grid span in offset, and allow at most 1 axis per 12°
+    // wedge so a broad false parallel-band reflection cannot crowd out the
+    // true perpendicular conic symmetry axis.
+    let ang_tol = 12.0_f64.to_radians();
+    let mut chosen: Vec<(f64, f64)> = Vec::with_capacity(max_axes);
+    for &(_, th, sg) in &coarse {
+        let too_close = chosen.iter().any(|&(cth, _)| {
+            let dth = (th - cth).abs();
+            dth < ang_tol || (std::f64::consts::PI - dth).abs() < ang_tol
+        });
+        if !too_close {
+            // Polish locally around (th, sg): +-3 deg in 0.75 deg steps x +-3 cells in 0.5 cell steps.
+            let mut best_sc = score_line(th, sg);
+            let mut best_th = th;
+            let mut best_sg = sg;
+            for dt_i in -4..=4 {
+                let cand_th = th + (dt_i as f64) * 0.75_f64.to_radians();
+                for ds_i in -6..=6 {
+                    let cand_sg = sg + (ds_i as f64) * 0.5;
+                    let sc = score_line(cand_th, cand_sg);
+                    if sc > best_sc {
+                        best_sc = sc;
+                        best_th = cand_th;
+                        best_sg = cand_sg;
+                    }
+                }
+            }
+            // Canonicalize theta into [0, pi).
+            let mut canon_th = best_th.rem_euclid(std::f64::consts::PI);
+            let mut canon_sg = best_sg;
+            if (best_th - canon_th).abs() > 0.5 * std::f64::consts::PI {
+                canon_sg = -canon_sg;
+            }
+            if canon_th >= std::f64::consts::PI {
+                canon_th = 0.0;
+                canon_sg = -canon_sg;
+            }
+            chosen.push((canon_th, canon_sg));
+            if chosen.len() >= max_axes {
+                break;
+            }
+        }
+    }
+
+    chosen
+        .into_iter()
+        .map(|(th, sg)| (th, sg / scale))
+        .collect()
+}
+
+/// Symmetry-axis-guided high-tilt grid search (`38°..84°` detector tilt) for
+/// extreme-tilt flat-panel geometries where rings become parabolic/hyperbolic
+/// and the PONI can lie far from the peak centroid.
+///
+/// First detects the top reflection-symmetry axes `(theta, s_m)` of the peak
+/// pattern (which constrain both the tilt direction `psi = theta ± pi/2` and the
+/// transverse PONI coordinate `s_m`), reducing the 5D search to a fast, dense
+/// slice along each symmetry axis.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grid_search_top_k_extreme_tilt(
+    peaks: &[(f64, f64)],
+    dim1: usize,
+    dim2: usize,
+    calibrant: &Calibrant,
+    wavelength_m: f64,
+    pixel1: f64,
+    pixel2: f64,
+    options: &GridSearchOptions,
+) -> Vec<GridSearchCandidate> {
+    if peaks.is_empty() || dim1 == 0 || dim2 == 0 {
+        return Vec::new();
+    }
+
+    let axes = find_symmetry_axes(peaks, dim1, dim2, pixel1, pixel2, 4);
+    if axes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tth_targets: Vec<f64> = calibrant
+        .two_theta_rad(wavelength_m)
+        .into_iter()
+        .take(options.max_ring_index)
+        .flatten()
+        .collect();
+    tth_targets.sort_by(|a, b| a.total_cmp(b));
+    let lut = match RingLut::build(&tth_targets, options.tolerance_rad) {
+        Some(l) => l,
+        None => return Vec::new(),
+    };
+
+    let working: Vec<(f64, f64)> = if peaks.len() > options.max_peaks_for_grid {
+        let step = peaks.len().div_ceil(options.max_peaks_for_grid);
+        peaks.iter().step_by(step).copied().collect()
+    } else {
+        peaks.to_vec()
+    };
+    let working_m: Vec<(f64, f64)> = working
+        .iter()
+        .map(|&(d1, d2)| ((d1 + 0.5) * pixel1, (d2 + 0.5) * pixel2))
+        .collect();
+
+    let distances = logspace(
+        options.distance_min,
+        options.distance_max,
+        options.distance_steps,
+    );
+    let alpha_max = options
+        .rot_max
+        .clamp(45.0_f64.to_radians(), 85.0_f64.to_radians());
+    let alphas = linspace(38.0_f64.to_radians(), alpha_max, options.rot_steps.max(9));
+    let dpsis = [-3.5_f64.to_radians(), 0.0, 3.5_f64.to_radians()];
+    let n_t_steps = options.poni_grid_steps.max(15);
+
+    let h_m = dim1 as f64 * pixel1;
+    let w_m = dim2 as f64 * pixel2;
+    let corners = [(0.0, 0.0), (0.0, w_m), (h_m, 0.0), (h_m, w_m)];
+
+    let per_axis_k = (options.top_k / axes.len().max(1)).max(12);
+    let p_tol1 = 35.0 * pixel1;
+    let p_tol2 = 35.0 * pixel2;
+    let rot_tol = 4.0_f64.to_radians();
+    let mut chosen: Vec<ScoredCell> = Vec::with_capacity(per_axis_k * axes.len());
+
+    for &(theta, s_m) in &axes {
+        let (st, ct) = theta.sin_cos();
+        // Unit normal u = (ct, st), unit tangent v = (-st, ct) along symmetry line.
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for &(c1, c2) in &corners {
+            let t = -c1 * st + c2 * ct;
+            if t < t_min {
+                t_min = t;
+            }
+            if t > t_max {
+                t_max = t;
+            }
+        }
+        let span = t_max - t_min;
+        let t_vals = linspace(t_min - 0.35 * span, t_max + 0.35 * span, n_t_steps);
+        let ds = 0.010 * span;
+        let s_vals = [s_m - 2.0 * ds, s_m - ds, s_m, s_m + ds, s_m + 2.0 * ds];
+
+        // Build rotation pairs (r1, r2) for both tilt directions along the symmetry axis.
+        let mut rot_pairs: Vec<(f64, f64)> = Vec::with_capacity(alphas.len() * 2 * dpsis.len());
+        for &alpha in &alphas {
+            let (sa, ca) = alpha.sin_cos();
+            for sign in [-1.0_f64, 1.0_f64] {
+                let psi0 = theta + sign * std::f64::consts::FRAC_PI_2;
+                for &dpsi in &dpsis {
+                    let psi = psi0 + dpsi;
+                    let (sp, cp) = psi.sin_cos();
+                    let r2 = (sa * cp).clamp(-1.0, 1.0).asin();
+                    let r1 = (-sa * sp).atan2(ca);
+                    rot_pairs.push((r1, r2));
+                }
+            }
+        }
+
+        let n_s = s_vals.len();
+        let n_t = t_vals.len();
+
+        let mut axis_cells: Vec<ScoredCell> = rot_pairs
+            .par_iter()
+            .flat_map(|&(r1, r2)| {
+                let tc = TrigConsts::new(r1, r2);
+                let r00 = tc.cr2;
+                let r01 = tc.sr1 * tc.sr2;
+                let r02 = -tc.cr1 * tc.sr2;
+                let r11 = tc.cr1;
+                let r12 = tc.sr1;
+                let r20 = tc.sr2;
+                let r21 = -tc.cr2 * tc.sr1;
+                let r22 = tc.cr1 * tc.cr2;
+
+                let rot_peaks: Vec<[f32; 3]> = working_m
+                    .iter()
+                    .map(|&(ym, xm)| {
+                        [
+                            (ym * r00 + xm * r01) as f32,
+                            (xm * r11) as f32,
+                            (ym * r20 + xm * r21) as f32,
+                        ]
+                    })
+                    .collect();
+
+                let mut plane_scores = vec![0.0_f32; n_s * n_t];
+                let mut plane_meta = vec![(0usize, 0usize); n_s * n_t];
+                let mut per_d_best: Vec<ScoredCell> = Vec::with_capacity(distances.len() * 4);
+
+                for &d in &distances {
+                    let d_r02 = d * r02;
+                    let d_r12 = d * r12;
+                    let d_r22 = d * r22;
+
+                    for (is, &sv) in s_vals.iter().enumerate() {
+                        let row_off = is * n_t;
+                        for (it, &tv) in t_vals.iter().enumerate() {
+                            let p1 = sv * ct - tv * st;
+                            let p2 = sv * st + tv * ct;
+                            let ox = (-p1 * r00 - p2 * r01 + d_r02) as f32;
+                            let oy = (-p2 * r11 + d_r12) as f32;
+                            let oz = (-p1 * r20 - p2 * r21 + d_r22) as f32;
+
+                            let mut ring_mask_lo = 0u64;
+                            let mut ring_mask_hi = 0u64;
+                            let mut weight_sum = 0.0_f32;
+                            let mut count = 0usize;
+
+                            for &[px, py, pz] in &rot_peaks {
+                                let x = px + ox;
+                                let y = py + oy;
+                                let z = pz + oz;
+                                let norm2 = x * x + y * y + z * z;
+                                if norm2 <= 0.0 {
+                                    continue;
+                                }
+                                let norm = norm2.sqrt();
+                                let s = if z >= 0.0 {
+                                    let r2_xy = x * x + y * y;
+                                    (r2_xy / (2.0_f32 * norm * (norm + z))).sqrt()
+                                } else {
+                                    (0.5_f32 * (1.0 - (z / norm).clamp(-1.0, 1.0)))
+                                        .max(0.0)
+                                        .sqrt()
+                                };
+                                if let Some(e) = lut.lookup(s) {
+                                    let r = (s - e.s_near).abs();
+                                    if r < e.local_tol {
+                                        if e.ring_idx < 64 {
+                                            ring_mask_lo |= 1u64 << e.ring_idx;
+                                        } else if e.ring_idx < 128 {
+                                            ring_mask_hi |= 1u64 << (e.ring_idx - 64);
+                                        }
+                                        let u = r * e.inv_tol;
+                                        weight_sum += (-3.125_f32 * u * u).exp();
+                                        count += 1;
+                                    }
+                                }
+                            }
+
+                            plane_scores[row_off + it] = weight_sum;
+                            plane_meta[row_off + it] = if count > 0 {
+                                (
+                                    (ring_mask_lo.count_ones() + ring_mask_hi.count_ones())
+                                        as usize,
+                                    count,
+                                )
+                            } else {
+                                (0, 0)
+                            };
+                        }
+                    }
+
+                    for (is, &sv) in s_vals.iter().enumerate() {
+                        let row_off = is * n_t;
+                        for (it, &tv) in t_vals.iter().enumerate() {
+                            let idx = row_off + it;
+                            let sc = plane_scores[idx];
+                            let (n_rings, count) = plane_meta[idx];
+                            if count == 0 || sc <= 0.0 {
+                                continue;
+                            }
+                            let is_local_max = (is == 0 || sc >= plane_scores[idx - n_t])
+                                && (is + 1 == n_s || sc >= plane_scores[idx + n_t])
+                                && (it == 0 || sc >= plane_scores[idx - 1])
+                                && (it + 1 == n_t || sc >= plane_scores[idx + 1]);
+                            if is_local_max {
+                                let p1 = sv * ct - tv * st;
+                                let p2 = sv * st + tv * ct;
+                                per_d_best.push((sc, n_rings, count, (d, p1, p2, r1, r2)));
+                            }
+                        }
+                    }
+                }
+                per_d_best
+            })
+            .collect();
+
+        axis_cells.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut axis_chosen = 0usize;
+        for entry in axis_cells {
+            if entry.2 == 0 {
+                continue;
+            }
+            let (d, p1, p2, r1, r2) = entry.3;
+            let too_close = chosen.iter().any(|(_, _, _, (cd, cp1, cp2, cr1, cr2))| {
+                (d / cd - 1.0).abs() < 0.08
+                    && (r1 - cr1).abs() < rot_tol
+                    && (r2 - cr2).abs() < rot_tol
+                    && (p1 - cp1).abs() < p_tol1
+                    && (p2 - cp2).abs() < p_tol2
+            });
+            if !too_close {
+                chosen.push(entry);
+                axis_chosen += 1;
+                if axis_chosen >= per_axis_k {
+                    break;
+                }
+            }
+        }
+    }
+
+    chosen.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    chosen
+        .into_iter()
+        .map(|(_weight, n_rings, n_inliers, (d, p1, p2, r1, r2))| {
+            let mut poni = Poni::new();
+            poni.pixel1 = pixel1;
+            poni.pixel2 = pixel2;
+            poni.distance = d;
+            poni.poni1 = p1;
+            poni.poni2 = p2;
+            poni.rot1 = r1;
+            poni.rot2 = r2;
+            poni.rot3 = 0.0;
+            poni.wavelength = wavelength_m;
+            GridSearchCandidate {
+                poni,
+                n_inliers,
+                n_rings_hit: n_rings,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +1443,67 @@ mod tests {
                     && (c.poni.rot1 - poni.rot1).abs() < 12.0_f64.to_radians()
             }),
             "top_k should include a candidate near the true tilted basin"
+        );
+    }
+
+    #[test]
+    fn find_symmetry_axes_recovers_axis_for_tilted_and_nonsquare_patterns() {
+        let cal = synthetic_calibrant();
+
+        // Horizontal symmetry axis near theta = 0 (rot1 = -72°, non-square pixels).
+        let mut poni = Poni::new();
+        poni.pixel1 = 2.0e-4;
+        poni.pixel2 = 3.0e-4;
+        poni.distance = 0.16;
+        poni.poni1 = 250.0 * poni.pixel1;
+        poni.poni2 = 150.0 * poni.pixel2;
+        poni.rot1 = -72.0_f64.to_radians();
+        poni.rot2 = 0.0;
+        poni.wavelength = 5.0e-11;
+
+        let dim1 = 1024usize;
+        let dim2 = 1024usize;
+        let tc = TrigConsts::new(poni.rot1, poni.rot2);
+        let tths: Vec<f64> = cal
+            .two_theta_rad(poni.wavelength)
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut peaks = Vec::new();
+        for r in (0..dim1).step_by(4) {
+            for c in (0..dim2).step_by(4) {
+                let t = tth_at(
+                    r as f64,
+                    c as f64,
+                    poni.distance,
+                    poni.poni1,
+                    poni.poni2,
+                    poni.pixel1,
+                    poni.pixel2,
+                    &tc,
+                );
+                if tths.iter().any(|&tk| (t - tk).abs() < 1.5e-3) {
+                    peaks.push((r as f64, c as f64));
+                }
+            }
+        }
+        assert!(peaks.len() > 200);
+        let axes = find_symmetry_axes(&peaks, dim1, dim2, poni.pixel1, poni.pixel2, 3);
+        assert!(!axes.is_empty());
+        let (th, s_m) = axes[0];
+        let ang_err = th.min(std::f64::consts::PI - th);
+        let dist_to_poni_px =
+            (poni.poni1 * th.cos() + poni.poni2 * th.sin() - s_m).abs() / poni.pixel1;
+        assert!(
+            ang_err < 3.0_f64.to_radians(),
+            "expected theta near 0/pi, got {:.2}°",
+            th.to_degrees()
+        );
+        assert!(
+            dist_to_poni_px < 25.0,
+            "expected axis to pass within 25 px of PONI, got {dist_to_poni_px:.1} px (th={:.2}°, s={:.1} px)",
+            th.to_degrees(),
+            s_m / poni.pixel1
         );
     }
 }

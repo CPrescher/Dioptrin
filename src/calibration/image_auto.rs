@@ -49,7 +49,10 @@ use crate::poni::Poni;
 use super::auto::{AutoCalibrateDiagnostics, AutoCalibrateError};
 use super::calibrant::Calibrant;
 use super::center::{RingCenterOptions, estimate_ring_center};
-use super::grid_search::{GridSearchOptions, grid_search_top_k, grid_search_top_k_beam_centered};
+use super::grid_search::{
+    GridSearchOptions, grid_search_top_k, grid_search_top_k_beam_centered,
+    grid_search_top_k_extreme_tilt,
+};
 use super::massif::gaussian_blur;
 use super::refinement::{
     CalibrationOptions, CalibrationPoints, CalibrationResult, Loss, ParamMask, refine,
@@ -1265,6 +1268,82 @@ fn auto_calibrate_image_impl(
         ));
     }
 
+    // 4b. Extreme-tilt fallback (38°–84° detector tilt): symmetry-axis-guided
+    //     search for hyperbolic/parabolic ring geometries where the PONI can
+    //     lie far from the peak centroid. Only runs once (on the primary pass)
+    //     when both radial and ±45° grid paths failed verification.
+    if options.enable_tilt_fallback
+        && allow_retry
+        && let Some((ext_res, ext_diag, ext_rings)) = try_extreme_tilt_fallback(
+            &residual,
+            &noise,
+            sigma_r,
+            &valid,
+            dim1,
+            dim2,
+            &peaks,
+            calibrant,
+            wavelength_m,
+            pixel1,
+            pixel2,
+            d_min,
+            d_max,
+            is_strip_detector,
+            options,
+            &mut on_progress,
+        )?
+    {
+        let ext_metrics = evaluate_peak_match(
+            &peaks,
+            &valid,
+            dim1,
+            dim2,
+            &ext_res.poni,
+            calibrant,
+            VERIFY_TOL_RAD,
+            options.max_ring_index,
+            options.detector.as_ref(),
+        );
+        let kappa = if ext_metrics.chance_frac < 0.85 {
+            (ext_metrics.inlier_frac - ext_metrics.chance_frac) / (1.0 - ext_metrics.chance_frac)
+        } else {
+            0.0
+        };
+        if kappa >= 0.35
+            && ext_rings >= 4
+            && ext_res.rms_rad < 1.0e-3
+            && ext_metrics.inlier_rms_rad < 1.0e-3
+            && is_verified_calibration(
+                &ext_res,
+                ext_rings,
+                &ext_metrics,
+                peaks.len(),
+                d_min,
+                d_max,
+                options.starting_distance.is_some(),
+            )
+        {
+            return Ok(finalize_auto_calibration(
+                ext_res,
+                ext_diag,
+                ext_rings,
+                "Verified extreme-tilt fit",
+                image,
+                &peaks,
+                &ext_metrics,
+                &residual,
+                &noise,
+                sigma_r,
+                &valid,
+                dim1,
+                dim2,
+                calibrant,
+                options,
+                on_progress,
+            ));
+        }
+    }
+
     // 5. Automatic parameter restart when primary calibration fails
     //    verification (e.g. faint rings missed at 3.5σ, bright rings clipped
     //    by auto-saturation, or too many outer rings confusing initial search).
@@ -1587,11 +1666,23 @@ fn count_supported_rings(assignments: &[Option<usize>], min_pts_per_ring: usize)
     counts.values().filter(|&&c| c >= min_pts_per_ring).count()
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct PeakMatchMetrics {
     inlier_frac: f64,
     inlier_rms_rad: f64,
     ring_recall: f64,
+    chance_frac: f64,
+}
+
+impl Default for PeakMatchMetrics {
+    fn default() -> Self {
+        Self {
+            inlier_frac: 0.0,
+            inlier_rms_rad: 0.0,
+            ring_recall: 0.0,
+            chance_frac: 1.0,
+        }
+    }
 }
 
 fn is_verified_calibration(
@@ -1849,10 +1940,73 @@ fn evaluate_peak_match(
         0.0
     };
 
+    // Estimate chance hit rate from both (a) the geometric fraction of
+    // [tth_lo, tth_hi] covered by ring inlier windows and (b) the empirical hit
+    // rate when shifting observed 2θ values off-ring by ±(1.5, 2.5, 3.5) * tol.
+    // Taking the maximum catches both uniform noise and peaks piled up in dense
+    // high-2θ ring forests under extreme tilt.
+    let span_tth = tth_hi - tth_lo;
+    let interval_chance = if span_tth > 1e-6 {
+        let mut covered = 0.0_f64;
+        let mut cur_lo = f64::NEG_INFINITY;
+        let mut cur_hi = f64::NEG_INFINITY;
+        for &(tth_k, local_tol, _) in &targets {
+            let a = (tth_k - local_tol).max(tth_lo);
+            let b = (tth_k + local_tol).min(tth_hi);
+            if b <= a {
+                continue;
+            }
+            if a <= cur_hi {
+                cur_hi = cur_hi.max(b);
+            } else {
+                if cur_hi > cur_lo {
+                    covered += cur_hi - cur_lo;
+                }
+                cur_lo = a;
+                cur_hi = b;
+            }
+        }
+        if cur_hi > cur_lo {
+            covered += cur_hi - cur_lo;
+        }
+        (covered / span_tth).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let shift_offsets = [
+        -3.5 * tol_rad,
+        -2.5 * tol_rad,
+        -1.5 * tol_rad,
+        1.5 * tol_rad,
+        2.5 * tol_rad,
+        3.5 * tol_rad,
+    ];
+    let mut shifted_hits_total = 0usize;
+    for &dt in &shift_offsets {
+        for &tth in &obs_tths {
+            let t_s = tth + dt;
+            if t_s <= 0.0 {
+                continue;
+            }
+            let pos = targets.partition_point(|&(t, _, _)| t < t_s);
+            let hit = [pos.saturating_sub(1), pos]
+                .into_iter()
+                .any(|ck| ck < n_t && (t_s - targets[ck].0).abs() <= targets[ck].1);
+            if hit {
+                shifted_hits_total += 1;
+            }
+        }
+    }
+    let shifted_chance =
+        (shifted_hits_total as f64 / (shift_offsets.len() * peaks.len()) as f64).clamp(0.0, 1.0);
+    let chance_frac = interval_chance.max(shifted_chance);
+
     PeakMatchMetrics {
         inlier_frac,
         inlier_rms_rad,
         ring_recall,
+        chance_frac,
     }
 }
 
@@ -3637,7 +3791,7 @@ fn extract_ring_peaks_2d_with_tangent(
         .take(max_ring_index.saturating_add(1))
         .flatten()
         .copied()
-        .filter(|t| t.is_finite() && *t > 1e-4 && *t < PI * 0.49)
+        .filter(|t| t.is_finite() && *t > 1e-4 && *t < PI * 0.99)
         .collect();
     let mut pts = CalibrationPoints::new();
     let mut n_rings_with_pts = 0usize;
@@ -3649,7 +3803,7 @@ fn extract_ring_peaks_2d_with_tangent(
             break;
         }
         let tth = match opt_tth {
-            Some(t) if t.is_finite() && *t > 1e-4 && *t < PI * 0.49 => *t,
+            Some(t) if t.is_finite() && *t > 1e-4 && *t < PI * 0.99 => *t,
             _ => continue,
         };
         let local_spacing_rad = valid_tths
@@ -3665,7 +3819,7 @@ fn extract_ring_peaks_2d_with_tangent(
         // along outer rings so clipped high-2θ corner arcs receive plenty of
         // points instead of being starved by equal-azimuth sampling.
         let r_ref = (0.25 * dim1.max(dim2) as f64).max(64.0);
-        let r_ring_px = (poni.distance / poni.pixel1.min(poni.pixel2)) * tth.tan();
+        let r_ring_px = (poni.distance / poni.pixel1.min(poni.pixel2)) * tth.min(PI * 0.48).tan();
         let n_az_min = n_az.min(360) as f64;
         let n_az_ring = ((n_az as f64) * (r_ring_px / r_ref).max(1.0))
             .round()
@@ -4753,6 +4907,248 @@ where
         bootstrap_ring_center_d2: winning.poni.poni2,
     };
     Ok(Some((grid_res, diag, n_rings)))
+}
+
+fn try_extreme_tilt_fallback<F>(
+    residual: &[f64],
+    noise: &LocalNoiseGrid,
+    sigma_r: f64,
+    valid: &[bool],
+    dim1: usize,
+    dim2: usize,
+    peaks: &[(f64, f64)],
+    calibrant: &Calibrant,
+    wavelength_m: f64,
+    pixel1: f64,
+    pixel2: f64,
+    d_min: f64,
+    d_max: f64,
+    is_strip_detector: bool,
+    options: &AutoCalibrateImageOptions,
+    on_progress: &mut F,
+) -> Result<Option<(CalibrationResult, AutoCalibrateDiagnostics, usize)>, AutoCalibrateError>
+where
+    F: FnMut(AutoCalibrateProgress) -> bool,
+{
+    if !on_progress(AutoCalibrateProgress {
+        stage: AutoCalibrateStage::GridSearch,
+        message: "Running extreme-tilt symmetry-guided search…".into(),
+        progress: 0.91,
+        peaks: None,
+        ring_center_px: None,
+        candidate_poni: None,
+        candidate_rms_rad: None,
+        n_rings: None,
+    }) {
+        return Err(AutoCalibrateError::Cancelled);
+    }
+
+    let strong_peaks: &[(f64, f64)] = &peaks[..peaks.len().min(800)];
+
+    let (grid_d_min, grid_d_max, grid_d_steps) = match options.starting_distance {
+        Some(d0) if d0.is_finite() && d0 > 0.0 => {
+            if !options.refine_mask.distance {
+                (d0, d0, 1)
+            } else {
+                let factor = options.distance_tolerance_factor.clamp(1.1, 1.6);
+                ((d0 / factor).max(0.01), d0 * factor, 16)
+            }
+        }
+        _ => {
+            let hi = d_max.min(0.8).max(d_min * 1.5);
+            (d_min, hi, 24)
+        }
+    };
+
+    let grid_opts = GridSearchOptions {
+        distance_min: grid_d_min,
+        distance_max: grid_d_max,
+        distance_steps: grid_d_steps,
+        rot_max: 84.0_f64.to_radians(),
+        rot_steps: 17,
+        poni_search_radius_px: 0.0,
+        poni_grid_steps: 65,
+        tolerance_rad: 8.0e-3,
+        max_peaks_for_grid: 200,
+        max_ring_index: options.max_ring_index.min(24),
+        top_k: 60,
+    };
+
+    let candidates = grid_search_top_k_extreme_tilt(
+        strong_peaks,
+        dim1,
+        dim2,
+        calibrant,
+        wavelength_m,
+        pixel1,
+        pixel2,
+        &grid_opts,
+    );
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let mut pts = CalibrationPoints::new();
+    for &(d1, d2) in strong_peaks {
+        pts.push(d1, d2, None);
+    }
+    let refine_opts_coarse = CalibrationOptions {
+        mask: options.refine_mask,
+        loss: Loss::Huber { c: 3.0e-3 },
+        auto_assign_rings: true,
+        assign_tolerance_rad: 1.5e-2,
+        max_iter: options.max_iter,
+        tol: options.tol,
+    };
+    let refine_opts_fine = CalibrationOptions {
+        mask: options.refine_mask,
+        loss: Loss::Huber { c: 1.0e-3 },
+        auto_assign_rings: true,
+        assign_tolerance_rad: 3.0e-3,
+        max_iter: options.max_iter,
+        tol: options.tol,
+    };
+
+    let max_rot_rad = 86.0_f64.to_radians();
+    let detector = options.detector.as_ref();
+    let valid_tilt = |p: &Poni| {
+        p.distance.is_finite()
+            && p.distance > 0.005
+            && p.rot1.abs() <= max_rot_rad
+            && p.rot2.abs() <= max_rot_rad
+            && (p.rot1.cos() * p.rot2.cos()).abs() > 0.05
+    };
+
+    let refine_and_score = |start_poni: &Poni| -> Option<(CalibrationResult, f64)> {
+        let geom = make_geometry(dim1, dim2, start_poni.clone(), detector);
+        let res_coarse = refine(&geom, &pts, calibrant, &refine_opts_coarse).ok()?;
+        if !valid_tilt(&res_coarse.poni) {
+            return None;
+        }
+        let geom_fine = make_geometry(dim1, dim2, res_coarse.poni.clone(), detector);
+        let res = refine(&geom_fine, &pts, calibrant, &refine_opts_fine)
+            .ok()
+            .filter(|r| valid_tilt(&r.poni) && count_supported_rings(&r.assignments, 5) >= 3)
+            .unwrap_or(res_coarse);
+        if count_supported_rings(&res.assignments, 5) < 3 {
+            return None;
+        }
+        let m = evaluate_peak_match(
+            strong_peaks,
+            valid,
+            dim1,
+            dim2,
+            &res.poni,
+            calibrant,
+            2.0e-3,
+            options.max_ring_index,
+            detector,
+        );
+        let eff_rms = res.rms_rad + 0.35 * m.inlier_rms_rad;
+        let score = (m.inlier_frac * m.ring_recall.max(0.05).powi(2)) / (eff_rms + 2.0e-4);
+        Some((res, score))
+    };
+
+    let best_grid: Option<(
+        CalibrationResult,
+        &super::grid_search::GridSearchCandidate,
+        f64,
+        usize,
+    )> = candidates
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, cand)| {
+            refine_and_score(&cand.poni).map(|(res, score)| (res, cand, score, idx))
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
+    let Some((grid_res, winning, grid_score, _)) = best_grid else {
+        return Ok(None);
+    };
+
+    let grid_n_rings = count_supported_rings(&grid_res.assignments, 5);
+    if !on_progress(AutoCalibrateProgress {
+        stage: AutoCalibrateStage::PolishingGrid,
+        message: format!(
+            "Polishing extreme-tilt geometry ({:.1} mm, {} rings, RMS {:.4}°)",
+            grid_res.poni.distance * 1e3,
+            grid_n_rings,
+            grid_res.rms_rad.to_degrees()
+        ),
+        progress: 0.94,
+        peaks: None,
+        ring_center_px: None,
+        candidate_poni: Some(grid_res.poni.clone()),
+        candidate_rms_rad: Some(grid_res.rms_rad),
+        n_rings: Some(grid_n_rings),
+    }) {
+        return Err(AutoCalibrateError::Cancelled);
+    }
+
+    let n_az = if is_strip_detector { 360 } else { 180 };
+    let polish_ring_cap = options.max_ring_index;
+    let polish_fine = options
+        .search_half_width_px
+        .map(|w| w.clamp(3, 16))
+        .unwrap_or(4);
+    let polish_coarse = (polish_fine * 2).clamp(8, 20);
+    let final_polish_rings = options.max_ring_index.clamp(8, 28);
+    let polish_passes = [
+        (polish_coarse, 2.0e-3, n_az, final_polish_rings.min(8)),
+        (polish_fine, 1.0e-3, n_az, final_polish_rings.min(16)),
+        (polish_fine, 8.0e-4, n_az, final_polish_rings),
+    ];
+    if let Some((polished, n_rings)) = iterative_2d_refine(
+        residual,
+        noise,
+        sigma_r,
+        valid,
+        dim1,
+        dim2,
+        grid_res.poni.clone(),
+        calibrant,
+        options,
+        polish_ring_cap,
+        &polish_passes,
+    ) {
+        let m = evaluate_peak_match(
+            strong_peaks,
+            valid,
+            dim1,
+            dim2,
+            &polished.poni,
+            calibrant,
+            2.0e-3,
+            options.max_ring_index,
+            detector,
+        );
+        let eff_rms = polished.rms_rad + 0.35 * m.inlier_rms_rad;
+        let pol_score = (m.inlier_frac * m.ring_recall.max(0.05).powi(2)) / (eff_rms + 2.0e-4);
+        if n_rings >= 4 && pol_score >= grid_score * 0.9 {
+            let diag = AutoCalibrateDiagnostics {
+                n_detected_ellipses: candidates.len(),
+                n_identified_ellipses: n_rings,
+                bootstrap_distance: winning.poni.distance,
+                bootstrap_ring_center_d1: winning.poni.poni1,
+                bootstrap_ring_center_d2: winning.poni.poni2,
+            };
+            return Ok(Some((polished, diag, n_rings)));
+        }
+        if n_rings >= 4 && polished.rms_rad < 1.5e-3 {
+            let g_rings = count_supported_rings(&grid_res.assignments, 5);
+            if g_rings >= 4 {
+                let diag = AutoCalibrateDiagnostics {
+                    n_detected_ellipses: candidates.len(),
+                    n_identified_ellipses: g_rings,
+                    bootstrap_distance: winning.poni.distance,
+                    bootstrap_ring_center_d1: winning.poni.poni1,
+                    bootstrap_ring_center_d2: winning.poni.poni2,
+                };
+                return Ok(Some((grid_res, diag, g_rings)));
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
