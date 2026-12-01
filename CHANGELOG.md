@@ -5,6 +5,23 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.2] - 2026-12-01
+
+### Added
+
+- **Symmetry-guided extreme-tilt fallback in image auto-calibration**:
+  - Extended `auto_calibrate_image_with_progress` and the calibration grid
+    search (`src/calibration/grid_search.rs`, `src/calibration/image_auto.rs`)
+    with a symmetry-guided extreme-tilt fallback for steep detector tilts where
+    standard ring tracing fails to lock on.
+
+### Fixed
+
+- **`SmoothSpline` global rigid-body rotation gauge-fix** (#103):
+  - Constrained the global rigid-body rotation nullspace in `SmoothSpline`
+    distortion estimation (`src/calibration/distortion.rs`) to prevent
+    unconstrained rotational drift.
+
 ## [0.20.1] - 2026-11-28
 
 ### Added
