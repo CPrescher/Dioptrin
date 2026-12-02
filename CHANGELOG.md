@@ -5,6 +5,19 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.3] - 2026-12-02
+
+### Fixed
+
+- **Outer-ring extension in `refine_image`** (#105):
+  - Clamped initial wide-window lock-in passes to `<= 16` inner rings and
+    routed outer-ring extension through tangent-averaged
+    `extend_to_all_detector_rings` for both uncapped (`max_rings: None`) and
+    capped (`max_rings: Some(k)`) calls.
+  - Added `verify_fit` and relative peak-match non-regression checks
+    (`inlier_rms_rad`, `ring_recall`, `inlier_frac`) plus an explicit
+    `|Δλ/λ| < 2%` bound when wavelength is refined during outer-ring extension.
+
 ## [0.20.2] - 2026-12-01
 
 ### Added
