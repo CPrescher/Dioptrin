@@ -203,9 +203,10 @@ pub struct RefineImageOptions {
     /// Maximum calibrant ring index searched (default `100`).
     pub max_ring_index: usize,
     /// Optional cap on the number of visible calibrant rings included.
-    /// When `None` (default), refines progressively and then automatically
-    /// extends to every geometrically visible resolved ring on the detector
-    /// (up to `max_ring_index`). When `Some(k)`, strictly respects `k`.
+    /// Initial wide-window passes lock onto up to `min(k, 16)` inner rings,
+    /// then the tangent-averaged outer-ring extension polishes up to `k`
+    /// rings (or every geometrically visible resolved ring up to
+    /// `max_ring_index` when `None`, the default).
     pub max_rings: Option<usize>,
     /// Number of azimuthal sectors sampled around each ring (default `72`).
     pub n_azimuth: usize,
@@ -539,7 +540,7 @@ pub fn refine_image(
     let n_passes = options.n_passes.clamp(1, 6);
     let n_az = options.n_azimuth.clamp(12, 360);
     let max_ring_index = options.max_ring_index.max(1);
-    let base_max_rings = options.max_rings.map(|k| k.max(1)).unwrap_or(16);
+    let base_max_rings = options.max_rings.map(|k| k.clamp(1, 16)).unwrap_or(16);
     let detector = options.detector.as_ref();
     let base_hw = options
         .search_half_width_px
@@ -729,30 +730,63 @@ pub fn refine_image(
     }
 
     // Automatically extend to every geometrically visible resolved ring on the
-    // detector (up to `max_ring_index`) when the caller did not set `max_rings`.
-    if options.max_rings.is_none()
-        && let Some((ext_cal, ext_pts, ext_rings)) = extend_to_all_detector_rings(
-            &calibration,
-            Some(&points),
-            n_rings,
-            max_ring_index,
-            &residual,
-            &noise,
-            sigma_r,
-            &valid,
-            dim1,
-            dim2,
-            calibrant,
-            refine_mask,
-            n_az,
-            options.max_iter,
-            options.tol,
-            detector,
-        )
+    // detector (up to `options.max_rings` if set, otherwise `max_ring_index`),
+    // checking both `verify_fit` and relative peak-match non-regression.
+    if let Some((ext_cal, ext_pts, ext_rings)) = extend_to_all_detector_rings(
+        &calibration,
+        Some(&points),
+        n_rings,
+        options.max_rings,
+        max_ring_index,
+        &residual,
+        &noise,
+        sigma_r,
+        &valid,
+        dim1,
+        dim2,
+        calibrant,
+        refine_mask,
+        n_az,
+        options.max_iter,
+        options.tol,
+        detector,
+    ) && verify_fit(&ext_cal, &ext_pts, ext_rings, &verify_peaks)
     {
-        calibration = ext_cal;
-        points = ext_pts;
-        n_rings = ext_rings;
+        let non_regression = if verify_peaks.len() >= 15 {
+            let prev_m = evaluate_peak_match(
+                &verify_peaks,
+                &valid,
+                dim1,
+                dim2,
+                &calibration.poni,
+                calibrant,
+                2.0e-3,
+                max_ring_index,
+                detector,
+            );
+            let ext_m = evaluate_peak_match(
+                &verify_peaks,
+                &valid,
+                dim1,
+                dim2,
+                &ext_cal.poni,
+                calibrant,
+                2.0e-3,
+                max_ring_index,
+                detector,
+            );
+            ext_m.inlier_rms_rad
+                <= (prev_m.inlier_rms_rad * 1.15).max(prev_m.inlier_rms_rad + 5.0e-5)
+                && ext_m.ring_recall + 0.02 >= prev_m.ring_recall
+                && ext_m.inlier_frac + 0.02 >= prev_m.inlier_frac
+        } else {
+            true
+        };
+        if non_regression {
+            calibration = ext_cal;
+            points = ext_pts;
+            n_rings = ext_rings;
+        }
     }
 
     // Compute `start_rms_rad` on the final returned `points` so it is directly
@@ -1443,15 +1477,17 @@ fn detector_visible_ring_limit(
 }
 
 /// After calibration converges, automatically determine how many calibrant
-/// rings geometrically fall on the detector (up to `max_ring_index`) and
-/// extend the 2D ring-profile polish across all resolved visible rings using
-/// 2 shrinking passes with azimuthal tangent averaging (`√7×` SNR boost on
-/// faint outer arcs), never degrading the verified geometry.
+/// rings geometrically fall on the detector (up to `max_rings` if set,
+/// otherwise `max_ring_index`) and extend the 2D ring-profile polish across
+/// all resolved visible rings using 2 shrinking passes with azimuthal tangent
+/// averaging (`√7×` SNR boost on faint outer arcs), guarding against drift
+/// from the verified inner geometry.
 #[allow(clippy::too_many_arguments)]
 fn extend_to_all_detector_rings(
     prev: &CalibrationResult,
     prev_points: Option<&CalibrationPoints>,
     prev_n_rings: usize,
+    max_rings: Option<usize>,
     max_ring_index: usize,
     residual: &[f64],
     noise: &LocalNoiseGrid,
@@ -1471,7 +1507,8 @@ fn extend_to_all_detector_rings(
 
     let n_det = detector_visible_ring_limit(&prev.poni, dim1, dim2, calibrant, detector)
         .min(max_ring_index);
-    if n_det <= prev_n_rings {
+    let target_rings = max_rings.map_or(n_det, |cap| cap.max(1).min(n_det));
+    if target_rings <= prev_n_rings {
         return None;
     }
 
@@ -1489,7 +1526,7 @@ fn extend_to_all_detector_rings(
             calibrant,
             hw,
             n_az,
-            n_det,
+            target_rings,
             n_det,
             3,
             detector.map(|d| PixelWarp::Detector(d.as_ref())),
@@ -1527,14 +1564,26 @@ fn extend_to_all_detector_rings(
                 eval_points_rms_rad(&prev.poni, dim1, dim2, pp, calibrant, detector),
                 eval_points_rms_rad(&ext.poni, dim1, dim2, pp, calibrant, detector),
             ) {
-                (Some(r_prev), Some(r_ext)) => r_ext <= (r_prev * 1.25).max(r_prev + 1.0e-4),
+                (Some(r_prev), Some(r_ext)) => r_ext <= (r_prev * 2.0).max(r_prev + 2.5e-4),
                 _ => true,
             }
         }
         None => true,
     };
     let rms_ok = ext.rms_rad <= (prev.rms_rad * 2.2).max(1.2e-3);
-    if ext_rings > prev_n_rings && inner_ok && rms_ok && rel_d < 0.015 && dp1.max(dp2) < 15.0 {
+    let rel_wl = (ext.poni.wavelength / prev.poni.wavelength - 1.0).abs();
+    let (max_rel_d, max_dp, wl_ok) = if refine_mask.wavelength {
+        (0.02, 20.0, rel_wl < 0.02)
+    } else {
+        (0.015, 15.0, true)
+    };
+    if ext_rings > prev_n_rings
+        && inner_ok
+        && rms_ok
+        && rel_d < max_rel_d
+        && dp1.max(dp2) < max_dp
+        && wl_ok
+    {
         Some((ext, pts, ext_rings))
     } else {
         None
@@ -1564,6 +1613,7 @@ fn finalize_auto_calibration(
         &res,
         None,
         n_rings,
+        None,
         options.max_ring_index,
         residual,
         noise,
@@ -5303,5 +5353,115 @@ mod tests {
             "unsaturated peak should not trigger ceiling, got {upper_u}"
         );
         assert!(valid_u[32 * dim2 + 32]);
+    }
+
+    #[test]
+    fn refine_image_extends_outer_rings_with_and_without_max_rings_cap() {
+        // Synthetic 26-ring calibrant on a 1024x1024 tilted detector with a small
+        // outer-ring parallax-like radial shift so inner-16-only fit differs
+        // slightly from the full-detector fit, mirroring a high-tilt detector.
+        let dim1 = 1024usize;
+        let dim2 = 1024usize;
+        let pix = 1.5e-4;
+        let wl = 0.5e-10;
+        let true_poni = Poni {
+            distance: 0.11,
+            poni1: 512.0 * pix,
+            poni2: 512.0 * pix,
+            rot1: 0.25,
+            rot2: -0.05,
+            rot3: 0.0,
+            pixel1: pix,
+            pixel2: pix,
+            wavelength: wl,
+            ..Default::default()
+        };
+        let d_spacings: Vec<f64> = (0..26)
+            .map(|k| {
+                let tth = (4.0 + k as f64 * 1.45).to_radians();
+                wl / (2.0 * (0.5 * tth).sin()) * 1e10
+            })
+            .collect();
+        let cal = Calibrant::from_d_spacings("Synthetic26", d_spacings);
+        let tth_targets: Vec<f64> = cal.two_theta_rad(wl).into_iter().flatten().collect();
+
+        let tc = crate::geometry::math::TrigonometricConstants::new(&true_poni);
+        let mut image = vec![20.0_f64; dim1 * dim2];
+        for r in 0..dim1 {
+            for c in 0..dim2 {
+                let (p1, p2, p3) = pixel_p123(None, dim1, dim2, &true_poni, r as f64, c as f64);
+                let x1 = crate::geometry::math::f_x1(&p1, &p2, &p3, &tc);
+                let x2 = crate::geometry::math::f_x2(&p1, &p2, &p3, &tc);
+                let x3 = crate::geometry::math::f_x3(&p1, &p2, &p3, &tc);
+                let tth = crate::geometry::math::f_tth(&x1, &x2, &x3);
+                // Add a small quadratic 2theta drift so inner-16-only fit differs
+                // slightly from the full-detector fit, mirroring a high-tilt detector.
+                let tth_shifted = tth + 8.0e-4 * (tth - 0.08).max(0.0).powi(2);
+                let mut val = 20.0 + ((r * 31 + c * 17) % 7) as f64 * 0.2;
+                for &target in &tth_targets {
+                    let dt = tth_shifted - target;
+                    if dt.abs() < 0.01 {
+                        val += 500.0 * (-0.5 * (dt / 0.0016).powi(2)).exp();
+                    }
+                }
+                image[r * dim2 + c] = val;
+            }
+        }
+
+        let mut start_poni = true_poni.clone();
+        start_poni.distance += 0.0005;
+        start_poni.poni1 += 1.5 * pix;
+
+        let mask = ParamMask {
+            distance: true,
+            poni1: true,
+            poni2: true,
+            rot1: true,
+            rot2: true,
+            rot3: false,
+            wavelength: false,
+        };
+
+        let res_all = refine_image(
+            &image,
+            dim1,
+            dim2,
+            None,
+            &start_poni,
+            &cal,
+            &RefineImageOptions {
+                refine_mask: mask,
+                max_rings: None,
+                max_ring_index: 50,
+                ..Default::default()
+            },
+        )
+        .expect("refine_image(max_rings=None) should succeed");
+        assert!(
+            res_all.n_rings >= 22,
+            "expected outer-ring extension beyond 16 rings, got {}",
+            res_all.n_rings
+        );
+
+        let res_cap = refine_image(
+            &image,
+            dim1,
+            dim2,
+            None,
+            &start_poni,
+            &cal,
+            &RefineImageOptions {
+                refine_mask: mask,
+                max_rings: Some(20),
+                max_ring_index: 50,
+                ..Default::default()
+            },
+        )
+        .expect("refine_image(max_rings=Some(20)) should succeed");
+        assert!(
+            (19..=20).contains(&res_cap.n_rings),
+            "expected refine_image(max_rings=Some(20)) to reach ~20 rings, got {}",
+            res_cap.n_rings
+        );
     }
 }
