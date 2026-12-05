@@ -731,13 +731,19 @@ mod tests {
     fn map_in_pools_applies_the_requested_split() {
         use rayon::prelude::*;
         use std::collections::HashSet;
-        use std::sync::Mutex;
-        use std::time::Duration;
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
         for (workers, threads, n) in [(1, 3, 6), (3, 1, 9), (2, 2, 8), (8, 1, 3), (4, 2, 1)] {
+            let expected_peak = workers.min(n);
             let in_flight = AtomicUsize::new(0);
             let peak = AtomicUsize::new(0);
             let seen = Mutex::new(HashSet::new());
             let prepared = Mutex::new(None);
+            // Synchronize the first wave of `expected_peak` workers so peak
+            // concurrency is deterministic even when OS thread-pool startup
+            // is slow (e.g. Windows CI runners), with a timeout so regressions
+            // fail the assertion instead of deadlocking.
+            let gate = (Mutex::new((0usize, false)), Condvar::new());
             let outcomes = map_in_pools(
                 n,
                 workers,
@@ -754,7 +760,31 @@ mod tests {
                         .map(|_| rayon::current_num_threads())
                         .collect();
                     seen.lock().unwrap().insert(std::thread::current().id());
-                    std::thread::sleep(Duration::from_millis(30));
+                    {
+                        let (lock, cv) = &gate;
+                        let mut state = lock.lock().unwrap();
+                        if !state.1 {
+                            state.0 += 1;
+                            if state.0 >= expected_peak {
+                                state.1 = true;
+                                cv.notify_all();
+                            } else {
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                while !state.1 {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        break;
+                                    }
+                                    let (guard, timeout) = cv.wait_timeout(state, rem).unwrap();
+                                    state = guard;
+                                    if timeout.timed_out() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     if i == n / 2 && n > 2 {
                         panic!("item {i} failed");
@@ -781,7 +811,6 @@ mod tests {
                     }
                 }
             }
-            let expected_peak = workers.min(n);
             assert_eq!(
                 peak.load(Ordering::SeqCst),
                 expected_peak,
