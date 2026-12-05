@@ -379,6 +379,34 @@ impl Detector {
         }
         Ok(mask)
     }
+    /// Total dihedral transform from this detector's logical image grid to the
+    /// underlying unoriented base pixel grid used by [`Self::position`].
+    pub(crate) fn position_transform(&self) -> DetectorTransform {
+        match &self.map {
+            PixelMap::Transformed { base, operation } => compose(
+                base.position_transform(),
+                compose(*operation, orientation_flip(self.orientation)),
+            ),
+            _ => orientation_flip(self.orientation),
+        }
+    }
+    /// Physical pixel pitches `[slow, fast]` (metres) along `position()[1]` and
+    /// `position()[2]` for an image of logical `shape`, unwinding any
+    /// `PixelMap::Transformed` axis swaps so binning is evaluated on the base
+    /// detector's own axes.
+    pub(crate) fn base_effective_pixels(&self, shape: [usize; 2]) -> [f64; 2] {
+        match &self.map {
+            PixelMap::Transformed { base, operation } => {
+                let base_shape = if swaps_axes(*operation) {
+                    [shape[1], shape[0]]
+                } else {
+                    shape
+                };
+                base.base_effective_pixels(base_shape)
+            }
+            _ => self.effective_pixels(shape),
+        }
+    }
     /// The pixel permutation from this detector's image to the unoriented
     /// image of the detector that defines the circle: per level, the
     /// orientation flip, then the transform (`Transformed` maps), or the
@@ -596,6 +624,77 @@ fn inverse_offset(op: DetectorTransform, fr: f64, fc: f64) -> (f64, f64) {
         DetectorTransform::Vertical => (1. - fr, fc),
     }
 }
+/// Map continuous logical grid-boundary coordinates `(row, col)` (where pixel
+/// center `(d1, d2)` sits at `(d1 + 0.5, d2 + 0.5)`) on logical `shape = [h, w]`
+/// to the underlying unoriented base grid `(base_shape, rb, cb)`.
+pub(crate) fn inverse_grid_point(
+    op: DetectorTransform,
+    shape: [usize; 2],
+    row: f64,
+    col: f64,
+) -> ([usize; 2], f64, f64) {
+    let [h, w] = shape;
+    let (hf, wf) = (h as f64, w as f64);
+    match op {
+        DetectorTransform::Identity => (shape, row, col),
+        DetectorTransform::Half => (shape, hf - row, wf - col),
+        DetectorTransform::Transpose => ([w, h], col, row),
+        DetectorTransform::Transverse => ([w, h], wf - col, hf - row),
+        DetectorTransform::Left => ([w, h], col, hf - row),
+        DetectorTransform::Right => ([w, h], wf - col, row),
+        DetectorTransform::Horizontal => (shape, row, wf - col),
+        DetectorTransform::Vertical => (shape, hf - row, col),
+    }
+}
+/// Exact inverse of [`inverse_grid_point`]: map base grid-boundary coordinates
+/// `(rb, cb)` back to logical grid-boundary coordinates `(row, col)` on logical
+/// `shape = [h, w]`.
+pub(crate) fn forward_grid_point(
+    op: DetectorTransform,
+    shape: [usize; 2],
+    rb: f64,
+    cb: f64,
+) -> (f64, f64) {
+    let (hf, wf) = (shape[0] as f64, shape[1] as f64);
+    match op {
+        DetectorTransform::Identity => (rb, cb),
+        DetectorTransform::Half => (hf - rb, wf - cb),
+        DetectorTransform::Transpose => (cb, rb),
+        DetectorTransform::Transverse => (hf - cb, wf - rb),
+        DetectorTransform::Left => (hf - cb, rb),
+        DetectorTransform::Right => (cb, wf - rb),
+        DetectorTransform::Horizontal => (rb, wf - cb),
+        DetectorTransform::Vertical => (hf - rb, cb),
+    }
+}
+/// Linear differential of [`forward_grid_point`]: map a displacement `(dr_b, dc_b)`
+/// in base grid units into logical image grid units `(dr, dc)`.
+pub(crate) fn forward_delta(op: DetectorTransform, dr_b: f64, dc_b: f64) -> (f64, f64) {
+    match op {
+        DetectorTransform::Identity => (dr_b, dc_b),
+        DetectorTransform::Half => (-dr_b, -dc_b),
+        DetectorTransform::Transpose => (dc_b, dr_b),
+        DetectorTransform::Transverse => (-dc_b, -dr_b),
+        DetectorTransform::Left => (-dc_b, dr_b),
+        DetectorTransform::Right => (dc_b, -dr_b),
+        DetectorTransform::Horizontal => (dr_b, -dc_b),
+        DetectorTransform::Vertical => (-dr_b, dc_b),
+    }
+}
+/// Linear differential of [`inverse_grid_point`]: exact inverse of [`forward_delta`],
+/// mapping a logical image displacement `(dr, dc)` into base grid units `(dr_b, dc_b)`.
+pub(crate) fn inverse_delta(op: DetectorTransform, dr: f64, dc: f64) -> (f64, f64) {
+    match op {
+        DetectorTransform::Identity => (dr, dc),
+        DetectorTransform::Half => (-dr, -dc),
+        DetectorTransform::Transpose => (dc, dr),
+        DetectorTransform::Transverse => (-dc, -dr),
+        DetectorTransform::Left => (dc, -dr),
+        DetectorTransform::Right => (-dc, dr),
+        DetectorTransform::Horizontal => (dr, -dc),
+        DetectorTransform::Vertical => (-dr, dc),
+    }
+}
 /// `oriented` on whole pixels, as an image operation.
 fn orientation_flip(orientation: u8) -> DetectorTransform {
     match orientation {
@@ -608,7 +707,7 @@ fn orientation_flip(orientation: u8) -> DetectorTransform {
 fn is_identity(op: &DetectorTransform) -> bool {
     *op == DetectorTransform::Identity
 }
-fn swaps_axes(op: DetectorTransform) -> bool {
+pub(crate) fn swaps_axes(op: DetectorTransform) -> bool {
     matches!(
         op,
         DetectorTransform::Left
@@ -754,5 +853,98 @@ pub fn identify(shape: [usize; 2], pixels: Option<[f64; 2]>, description: &str) 
         selected,
         candidates,
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_TRANSFORMS: [DetectorTransform; 8] = [
+        DetectorTransform::Identity,
+        DetectorTransform::Half,
+        DetectorTransform::Transpose,
+        DetectorTransform::Transverse,
+        DetectorTransform::Left,
+        DetectorTransform::Right,
+        DetectorTransform::Horizontal,
+        DetectorTransform::Vertical,
+    ];
+
+    #[test]
+    fn grid_point_transforms_are_exact_inverses_and_match_position() {
+        let base_shape = [12usize, 20usize];
+        let (p1, p2) = (7.5e-5_f64, 1.25e-4_f64);
+        let slow: Vec<[[f64; 3]; 2]> = (0..base_shape[0])
+            .map(|r| [[0.0, r as f64 * p1, 0.0], [0.0, (r + 1) as f64 * p1, 0.0]])
+            .collect();
+        let fast: Vec<[[f64; 3]; 2]> = (0..base_shape[1])
+            .map(|c| [[0.0, 0.0, c as f64 * p2], [0.0, 0.0, (c + 1) as f64 * p2]])
+            .collect();
+
+        for orient in [1u8, 2, 3, 4] {
+            let mut base = Detector::custom(p1, p2);
+            base.max_shape = Some(base_shape);
+            base.orientation = orient;
+            base.map = PixelMap::Separable {
+                slow: slow.clone(),
+                fast: fast.clone(),
+            };
+
+            for op in ALL_TRANSFORMS {
+                let det = base.transformed(op).expect("transform separable");
+                let full_shape = det.max_shape.expect("transformed max_shape");
+                let total_op = det.position_transform();
+
+                // Check round-trip and differential at both unbinned and 2x2 binned shapes.
+                for bin in [1usize, 2] {
+                    let shape = [full_shape[0] / bin, full_shape[1] / bin];
+                    let [bp1, bp2] = det.base_effective_pixels(shape);
+                    assert!((bp1 - p1 * bin as f64).abs() < 1e-15);
+                    assert!((bp2 - p2 * bin as f64).abs() < 1e-15);
+
+                    for &(r, c) in &[
+                        (0.0, 0.0),
+                        (shape[0] as f64, shape[1] as f64),
+                        (1.3, 2.7),
+                        (0.5, shape[1] as f64 - 0.5),
+                        (-3.2, 15.8),
+                    ] {
+                        let (_, rb, cb) = inverse_grid_point(total_op, shape, r, c);
+                        let (r2, c2) = forward_grid_point(total_op, shape, rb, cb);
+                        assert!(
+                            (r2 - r).abs() < 1e-12 && (c2 - c).abs() < 1e-12,
+                            "roundtrip failed for orient={orient} op={op:?}: ({r},{c}) -> ({rb},{cb}) -> ({r2},{c2})"
+                        );
+
+                        // Finite-difference check on forward_delta and inverse_delta.
+                        let (dr_b, dc_b) = (0.37, -0.81);
+                        let (r_p, c_p) = forward_grid_point(total_op, shape, rb + dr_b, cb + dc_b);
+                        let (dr_l, dc_l) = forward_delta(total_op, dr_b, dc_b);
+                        assert!(
+                            ((r_p - r2) - dr_l).abs() < 1e-12 && ((c_p - c2) - dc_l).abs() < 1e-12,
+                            "forward_delta mismatch for orient={orient} op={op:?}"
+                        );
+                        let (dr_b2, dc_b2) = inverse_delta(total_op, dr_l, dc_l);
+                        assert!(
+                            (dr_b2 - dr_b).abs() < 1e-12 && (dc_b2 - dc_b).abs() < 1e-12,
+                            "inverse_delta roundtrip mismatch for orient={orient} op={op:?}"
+                        );
+
+                        // Inside or on the detector boundary, inverse_grid_point * base_effective_pixels must match det.position.
+                        if r >= 0.0 && r <= shape[0] as f64 && c >= 0.0 && c <= shape[1] as f64 {
+                            let pos = det.position(shape, r, c);
+                            assert!(
+                                (pos[1] - rb * bp1).abs() < 1e-12
+                                    && (pos[2] - cb * bp2).abs() < 1e-12,
+                                "position mismatch for orient={orient} op={op:?} bin={bin}: pos={pos:?} vs ({}, {})",
+                                rb * bp1,
+                                cb * bp2
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
