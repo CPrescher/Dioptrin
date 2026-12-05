@@ -1728,3 +1728,419 @@ fn auto_calibrate_image_extreme_tilt_variants() {
         "Random spots on 1024x1024 detector should be rejected"
     );
 }
+
+#[test]
+fn transformed_and_oriented_detector_auto_calibrate_and_refine_match_base() {
+    use std::sync::Arc;
+
+    use dioptrin::calibration::{
+        RefineImageOptions, auto_calibrate_image_with_mask, extract_ring_peaks, refine_image,
+    };
+    use dioptrin::detector::{Detector, DetectorTransform, PixelMap};
+    use dioptrin::geometry::Geometry;
+    use dioptrin::simulation::{RingIntensity, SimulationOptions, simulate_diffraction};
+
+    fn transform_image(
+        data: &[f64],
+        h: usize,
+        w: usize,
+        op: DetectorTransform,
+    ) -> (Vec<f64>, usize, usize) {
+        let (oh, ow) = match op {
+            DetectorTransform::Left
+            | DetectorTransform::Right
+            | DetectorTransform::Transpose
+            | DetectorTransform::Transverse => (w, h),
+            _ => (h, w),
+        };
+        let mut out = vec![0.0; oh * ow];
+        for r in 0..oh {
+            for c in 0..ow {
+                let (ir, ic) = match op {
+                    DetectorTransform::Identity => (r, c),
+                    DetectorTransform::Half => (oh - 1 - r, ow - 1 - c),
+                    DetectorTransform::Transpose => (c, r),
+                    DetectorTransform::Transverse => (ow - 1 - c, oh - 1 - r),
+                    DetectorTransform::Left => (c, oh - 1 - r),
+                    DetectorTransform::Right => (ow - 1 - c, r),
+                    DetectorTransform::Horizontal => (r, ow - 1 - c),
+                    DetectorTransform::Vertical => (oh - 1 - r, c),
+                };
+                out[r * ow + c] = data[ir * w + ic];
+            }
+        }
+        (out, oh, ow)
+    }
+
+    // 1. Jungfrau 500k (512x1024, PixelMap::Separable) with off-detector beam center
+    //    (matching EuXFEL HED CeO2 at 23.3 keV).
+    let jf_base = dioptrin::detector::named("Jungfrau 500k").expect("Jungfrau 500k");
+    let [bh, bw] = jf_base.max_shape.expect("Jungfrau 500k shape");
+    let px = jf_base.pixel1;
+    let wl = 12.398_419_843_320_026e-10 / 23.3;
+    let cal = Calibrant::builtin("CeO2").expect("builtin CeO2");
+
+    let mut truth = Poni::new();
+    truth.pixel1 = px;
+    truth.pixel2 = px;
+    truth.distance = 0.255;
+    truth.poni1 = -0.011;
+    truth.poni2 = -0.010;
+    truth.rot1 = -0.5_f64.to_radians();
+    truth.rot2 = -1.0_f64.to_radians();
+    truth.wavelength = wl;
+
+    let base_geom = Geometry::new(bh, bw, truth.clone())
+        .with_detector(Arc::new(jf_base.clone()))
+        .expect("attach Jungfrau 500k");
+    let base_frame = simulate_diffraction(
+        &base_geom,
+        &cal,
+        &SimulationOptions {
+            fwhm_rad: 1.5e-3,
+            ring_intensity: RingIntensity::FromCalibrant { fallback: 8_000.0 },
+            background: 5.0,
+            poisson_noise: true,
+            readout_noise: 1.0,
+            rng_seed: 2026_0103,
+            ..Default::default()
+        },
+    )
+    .expect("simulate Jungfrau 500k CeO2");
+
+    // Perturbed starting PONI for refine_image.
+    let mut perturbed = truth.clone();
+    perturbed.distance *= 1.015;
+    perturbed.poni1 += 3.0 * px;
+    perturbed.poni2 -= 3.0 * px;
+    perturbed.rot1 += 0.3_f64.to_radians();
+    perturbed.rot2 -= 0.25_f64.to_radians();
+
+    let mut identity_auto: Option<Poni> = None;
+    let mut identity_ref: Option<Poni> = None;
+
+    for op in [
+        DetectorTransform::Identity,
+        DetectorTransform::Half,
+        DetectorTransform::Horizontal,
+        DetectorTransform::Vertical,
+        DetectorTransform::Left,
+        DetectorTransform::Right,
+        DetectorTransform::Transpose,
+        DetectorTransform::Transverse,
+    ] {
+        let (img, h, w) = transform_image(&base_frame.data, bh, bw, op);
+        let det = Arc::new(jf_base.transformed(op).expect("transform Jungfrau 500k"));
+
+        let auto_opts = AutoCalibrateImageOptions {
+            starting_distance: Some(0.20),
+            detector: Some(Arc::clone(&det)),
+            ..Default::default()
+        };
+        let (auto_res, _) = auto_calibrate_image_with_mask(
+            &img, h, w, None, &cal, wl, det.pixel1, det.pixel2, &auto_opts,
+        )
+        .unwrap_or_else(|e| panic!("Jungfrau 500k {op:?} auto_calibrate failed: {e:?}"));
+        assert!(
+            auto_res.rms_rad < 3e-4,
+            "Jungfrau 500k {op:?} auto_calibrate RMS too high: {:.5}°",
+            auto_res.rms_rad.to_degrees()
+        );
+        assert_poni_close(
+            &format!("Jungfrau 500k {op:?} auto_calibrate"),
+            &auto_res.poni,
+            &truth,
+            5e-3,
+            6.0,
+            5e-3,
+        );
+        if let Some(ref base_p) = identity_auto {
+            assert_poni_close(
+                &format!("Jungfrau 500k {op:?} vs Identity auto_calibrate"),
+                &auto_res.poni,
+                base_p,
+                2e-3,
+                2.0,
+                2e-3,
+            );
+        } else {
+            identity_auto = Some(auto_res.poni.clone());
+        }
+
+        let ref_opts = RefineImageOptions {
+            detector: Some(Arc::clone(&det)),
+            ..Default::default()
+        };
+        let pts = extract_ring_peaks(&img, h, w, None, &truth, &cal, &ref_opts)
+            .unwrap_or_else(|e| panic!("Jungfrau 500k {op:?} extract_ring_peaks failed: {e:?}"));
+        assert!(
+            pts.len() >= 100,
+            "Jungfrau 500k {op:?}: expected >= 100 extracted ring peaks, got {}",
+            pts.len()
+        );
+
+        let ref_res = refine_image(&img, h, w, None, &perturbed, &cal, &ref_opts)
+            .unwrap_or_else(|e| panic!("Jungfrau 500k {op:?} refine_image failed: {e:?}"));
+        assert!(
+            ref_res.calibration.rms_rad < 3e-4,
+            "Jungfrau 500k {op:?} refine_image RMS too high: {:.5}°",
+            ref_res.calibration.rms_rad.to_degrees()
+        );
+        assert_poni_close(
+            &format!("Jungfrau 500k {op:?} refine_image"),
+            &ref_res.calibration.poni,
+            &truth,
+            5e-3,
+            6.0,
+            5e-3,
+        );
+        if let Some(ref base_p) = identity_ref {
+            assert_poni_close(
+                &format!("Jungfrau 500k {op:?} vs Identity refine_image"),
+                &ref_res.calibration.poni,
+                base_p,
+                2e-3,
+                2.0,
+                2e-3,
+            );
+        } else {
+            identity_ref = Some(ref_res.calibration.poni.clone());
+        }
+    }
+
+    // 2. Non-3 orientations (1, 2, 4) directly on a Separable detector.
+    for (orient, op) in [
+        (1u8, DetectorTransform::Half),
+        (2u8, DetectorTransform::Vertical),
+        (4u8, DetectorTransform::Horizontal),
+    ] {
+        let (img, h, w) = transform_image(&base_frame.data, bh, bw, op);
+        let mut det = jf_base.clone();
+        det.orientation = orient;
+        let det = Arc::new(det);
+        let auto_opts = AutoCalibrateImageOptions {
+            starting_distance: Some(0.20),
+            detector: Some(Arc::clone(&det)),
+            ..Default::default()
+        };
+        let (auto_res, _) =
+            auto_calibrate_image_with_mask(&img, h, w, None, &cal, wl, px, px, &auto_opts)
+                .unwrap_or_else(|e| panic!("orientation={orient} auto_calibrate failed: {e:?}"));
+        assert_poni_close(
+            &format!("Jungfrau 500k orientation={orient} auto_calibrate"),
+            &auto_res.poni,
+            &truth,
+            5e-3,
+            6.0,
+            5e-3,
+        );
+
+        let ref_opts = RefineImageOptions {
+            detector: Some(Arc::clone(&det)),
+            ..Default::default()
+        };
+        let pts = extract_ring_peaks(&img, h, w, None, &truth, &cal, &ref_opts)
+            .unwrap_or_else(|e| panic!("orientation={orient} extract_ring_peaks failed: {e:?}"));
+        assert!(
+            pts.len() >= 100,
+            "Jungfrau 500k orientation={orient}: expected >= 100 peaks, got {}",
+            pts.len()
+        );
+        let ref_res = refine_image(&img, h, w, None, &perturbed, &cal, &ref_opts)
+            .unwrap_or_else(|e| panic!("orientation={orient} refine_image failed: {e:?}"));
+        assert_poni_close(
+            &format!("Jungfrau 500k orientation={orient} refine_image"),
+            &ref_res.calibration.poni,
+            &truth,
+            5e-3,
+            6.0,
+            5e-3,
+        );
+    }
+
+    // 2b. 2x2 binned + Left-rotated Jungfrau 500k (512x256, exercises binned PixelMap::Transformed
+    //     and base_effective_pixels with swapped binning).
+    {
+        let (bin_h, bin_w) = (bh / 2, bw / 2);
+        let mut bin_base = vec![0.0; bin_h * bin_w];
+        for r in 0..bin_h {
+            for c in 0..bin_w {
+                bin_base[r * bin_w + c] = 0.25
+                    * (base_frame.data[(2 * r) * bw + (2 * c)]
+                        + base_frame.data[(2 * r) * bw + (2 * c + 1)]
+                        + base_frame.data[(2 * r + 1) * bw + (2 * c)]
+                        + base_frame.data[(2 * r + 1) * bw + (2 * c + 1)]);
+            }
+        }
+        let (bin_rot, rh, rw) = transform_image(&bin_base, bin_h, bin_w, DetectorTransform::Left);
+        let det_left = Arc::new(
+            jf_base
+                .transformed(DetectorTransform::Left)
+                .expect("Left-transform Jungfrau 500k"),
+        );
+        let [eff_p1, eff_p2] = det_left.effective_pixels([rh, rw]);
+        let (bin_auto, _) = auto_calibrate_image_with_mask(
+            &bin_rot,
+            rh,
+            rw,
+            None,
+            &cal,
+            wl,
+            eff_p1,
+            eff_p2,
+            &AutoCalibrateImageOptions {
+                starting_distance: Some(0.20),
+                detector: Some(Arc::clone(&det_left)),
+                ..Default::default()
+            },
+        )
+        .expect("2x2 binned Left-rotated Jungfrau 500k auto_calibrate should succeed");
+        assert_poni_close(
+            "2x2 binned Left-rotated Jungfrau 500k auto_calibrate",
+            &bin_auto.poni,
+            &truth,
+            8e-3,
+            8.0,
+            6e-3,
+        );
+        let mut bin_perturbed = perturbed.clone();
+        bin_perturbed.pixel1 = eff_p1;
+        bin_perturbed.pixel2 = eff_p2;
+        let bin_ref = refine_image(
+            &bin_rot,
+            rh,
+            rw,
+            None,
+            &bin_perturbed,
+            &cal,
+            &RefineImageOptions {
+                detector: Some(Arc::clone(&det_left)),
+                ..Default::default()
+            },
+        )
+        .expect("2x2 binned Left-rotated Jungfrau 500k refine_image should succeed");
+        assert_poni_close(
+            "2x2 binned Left-rotated Jungfrau 500k refine_image",
+            &bin_ref.calibration.poni,
+            &truth,
+            8e-3,
+            8.0,
+            6e-3,
+        );
+    }
+
+    // 3. Non-square pixels + swapped axes + PixelMap::Corners with out-of-plane bow (dz != 0)
+    //    + tilted geometry (exercises swapped base pitches, dz sensitivities, and 5D grid fallback).
+    let (nh, nw) = (256usize, 384usize);
+    let (p1_base, p2_base) = (1.5e-4_f64, 2.5e-4_f64);
+    let mut corner_vals = Vec::with_capacity(nh * nw);
+    for r in 0..nh {
+        for c in 0..nw {
+            let corner = |rf: f64, cf: f64| {
+                let nr = (rf - 0.5 * nh as f64) / (0.5 * nh as f64);
+                let nc = (cf - 0.5 * nw as f64) / (0.5 * nw as f64);
+                let dz = 6.0e-4 * (nr * nr + nc * nc);
+                [dz, rf * p1_base, cf * p2_base]
+            };
+            let (rf, cf) = (r as f64, c as f64);
+            corner_vals.push([
+                corner(rf, cf),
+                corner(rf + 1.0, cf),
+                corner(rf + 1.0, cf + 1.0),
+                corner(rf, cf + 1.0),
+            ]);
+        }
+    }
+    let mut corners_base = Detector::custom(p1_base, p2_base);
+    corners_base.max_shape = Some([nh, nw]);
+    corners_base.map = PixelMap::Corners {
+        shape: [nh, nw],
+        values: Arc::new(corner_vals),
+    };
+    let mut tilt_truth = Poni::new();
+    tilt_truth.pixel1 = p1_base;
+    tilt_truth.pixel2 = p2_base;
+    tilt_truth.distance = 0.085;
+    tilt_truth.poni1 = 128.0 * p1_base;
+    tilt_truth.poni2 = 192.0 * p2_base;
+    tilt_truth.rot1 = 22.0_f64.to_radians();
+    tilt_truth.rot2 = -14.0_f64.to_radians();
+    tilt_truth.wavelength = 3.738e-11;
+
+    let tilt_geom = Geometry::new(nh, nw, tilt_truth.clone())
+        .with_detector(Arc::new(corners_base.clone()))
+        .expect("attach non-square Corners detector");
+    let tilt_frame = simulate_diffraction(
+        &tilt_geom,
+        &cal,
+        &SimulationOptions {
+            fwhm_rad: 2.0e-3,
+            ring_intensity: RingIntensity::FromCalibrant { fallback: 10_000.0 },
+            background: 10.0,
+            poisson_noise: true,
+            readout_noise: 2.0,
+            rng_seed: 2026_0104,
+            ..Default::default()
+        },
+    )
+    .expect("simulate tilted non-square Corners CeO2");
+
+    let (rot_img, rh, rw) = transform_image(&tilt_frame.data, nh, nw, DetectorTransform::Left);
+    let rot_det = Arc::new(
+        corners_base
+            .transformed(DetectorTransform::Left)
+            .expect("rotate non-square Corners detector"),
+    );
+    let (rot_res, _) = auto_calibrate_image_with_mask(
+        &rot_img,
+        rh,
+        rw,
+        None,
+        &cal,
+        tilt_truth.wavelength,
+        rot_det.pixel1,
+        rot_det.pixel2,
+        &AutoCalibrateImageOptions {
+            starting_distance: Some(0.085),
+            detector: Some(Arc::clone(&rot_det)),
+            ..Default::default()
+        },
+    )
+    .expect("tilted non-square Left-rotated Corners auto_calibrate should succeed");
+    assert_poni_close(
+        "tilted non-square Left-rotated Corners auto_calibrate",
+        &rot_res.poni,
+        &tilt_truth,
+        5e-3,
+        2.0,
+        5e-3,
+    );
+
+    let mut tilt_perturbed = tilt_truth.clone();
+    tilt_perturbed.pixel1 = rot_det.pixel1;
+    tilt_perturbed.pixel2 = rot_det.pixel2;
+    tilt_perturbed.distance *= 1.02;
+    tilt_perturbed.poni1 += 2.5 * p1_base;
+    tilt_perturbed.poni2 -= 2.5 * p2_base;
+    let rot_ref = refine_image(
+        &rot_img,
+        rh,
+        rw,
+        None,
+        &tilt_perturbed,
+        &cal,
+        &RefineImageOptions {
+            detector: Some(Arc::clone(&rot_det)),
+            ..Default::default()
+        },
+    )
+    .expect("tilted non-square Left-rotated Corners refine_image should succeed");
+    assert_poni_close(
+        "tilted non-square Left-rotated Corners refine_image",
+        &rot_ref.calibration.poni,
+        &tilt_truth,
+        5e-3,
+        2.0,
+        5e-3,
+    );
+}

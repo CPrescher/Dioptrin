@@ -36,13 +36,16 @@
 
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::detector::Detector;
+use crate::detector::{
+    Detector, DetectorTransform, forward_delta, inverse_delta, inverse_grid_point, swaps_axes,
+};
 use crate::geometry::Geometry;
 use crate::poni::Poni;
 
@@ -634,8 +637,11 @@ pub fn refine_image(
             return false;
         }
         let rel_d_shift = (cal.poni.distance / start_poni.distance - 1.0).abs();
-        let dp1_shift = (cal.poni.poni1 - start_poni.poni1).abs() / start_poni.pixel1;
-        let dp2_shift = (cal.poni.poni2 - start_poni.poni2).abs() / start_poni.pixel2;
+        let [ref_p1, ref_p2] = detector
+            .map(|d| d.base_effective_pixels([dim1, dim2]))
+            .unwrap_or([start_poni.pixel1, start_poni.pixel2]);
+        let dp1_shift = (cal.poni.poni1 - start_poni.poni1).abs() / ref_p1;
+        let dp2_shift = (cal.poni.poni2 - start_poni.poni2).abs() / ref_p2;
         if rel_d_shift > 0.15 || dp1_shift.max(dp2_shift) > max_px_shift {
             return false;
         }
@@ -1556,8 +1562,11 @@ fn extend_to_all_detector_rings(
 
     let (ext, pts, ext_rings) = final_res?;
     let rel_d = (ext.poni.distance / prev.poni.distance - 1.0).abs();
-    let dp1 = (ext.poni.poni1 - prev.poni.poni1).abs() / prev.poni.pixel1;
-    let dp2 = (ext.poni.poni2 - prev.poni.poni2).abs() / prev.poni.pixel2;
+    let [ref_p1, ref_p2] = detector
+        .map(|d| d.base_effective_pixels([dim1, dim2]))
+        .unwrap_or([prev.poni.pixel1, prev.poni.pixel2]);
+    let dp1 = (ext.poni.poni1 - prev.poni.poni1).abs() / ref_p1;
+    let dp2 = (ext.poni.poni2 - prev.poni.poni2).abs() / ref_p2;
     let inner_ok = match prev_points {
         Some(pp) => {
             match (
@@ -3817,20 +3826,12 @@ fn extract_ring_peaks_2d_with_tangent(
     warp: Option<PixelWarp<'_>>,
 ) -> (CalibrationPoints, usize) {
     let tc_warp = warp.map(|_| crate::geometry::math::TrigonometricConstants::new(poni));
-    let (orient_s1, orient_s2) = match warp {
-        Some(PixelWarp::Detector(det)) => (
-            if matches!(det.orientation, 1 | 2) {
-                -1.0
-            } else {
-                1.0
-            },
-            if matches!(det.orientation, 1 | 4) {
-                -1.0
-            } else {
-                1.0
-            },
-        ),
-        _ => (1.0, 1.0),
+    let (det_op, base_p1, base_p2) = match warp {
+        Some(PixelWarp::Detector(det)) => {
+            let [bp1, bp2] = det.base_effective_pixels([dim1, dim2]);
+            (det.position_transform(), bp1, bp2)
+        }
+        _ => (DetectorTransform::Identity, poni.pixel1, poni.pixel2),
     };
     let tth_list = calibrant.two_theta_rad(poni.wavelength);
     // Precompute local angular spacing to nearest neighboring calibrant ring so
@@ -3869,7 +3870,7 @@ fn extract_ring_peaks_2d_with_tangent(
         // along outer rings so clipped high-2θ corner arcs receive plenty of
         // points instead of being starved by equal-azimuth sampling.
         let r_ref = (0.25 * dim1.max(dim2) as f64).max(64.0);
-        let r_ring_px = (poni.distance / poni.pixel1.min(poni.pixel2)) * tth.min(PI * 0.48).tan();
+        let r_ring_px = (poni.distance / base_p1.min(base_p2)) * tth.min(PI * 0.48).tan();
         let n_az_min = n_az.min(360) as f64;
         let n_az_ring = ((n_az as f64) * (r_ring_px / r_ref).max(1.0))
             .round()
@@ -3929,8 +3930,9 @@ fn extract_ring_peaks_2d_with_tangent(
                 (Some(hi), Some(lo)) => (hi, lo),
                 _ => continue,
             };
-            let du1 = (p_hi.0 - p_lo.0) * orient_s1;
-            let du2 = (p_hi.1 - p_lo.1) * orient_s2;
+            let db1 = (p_hi.0 - p_lo.0) * (poni.pixel1 / base_p1);
+            let db2 = (p_hi.1 - p_lo.1) * (poni.pixel2 / base_p2);
+            let (du1, du2) = forward_delta(det_op, db1, db2);
             let norm = du1.hypot(du2);
             if norm < 1e-9 {
                 continue;
@@ -4493,9 +4495,34 @@ where
         return Err(AutoCalibrateError::Cancelled);
     }
 
-    // Convert isotropic center back to detector metres (pyFAI pixel-center +0.5 convention).
-    let bootstrap_p1 = center_iso.0 * p_min + 0.5 * pixel1;
-    let bootstrap_p2 = center_iso.1 * p_min + 0.5 * pixel2;
+    // Convert logical ring center to base physical detector metres (pyFAI
+    // pixel-center +0.5 convention). Anchor at the nearest point on the
+    // detector via `det.position` so non-uniform module/ASIC gaps and spline
+    // offsets are preserved even when the ring center lies off-detector, then
+    // extrapolate any off-detector overshoot linearly along the base axes.
+    let (bootstrap_p1, bootstrap_p2) = match options.detector.as_ref() {
+        Some(det) => {
+            let r_grid = center_px.0 + 0.5;
+            let c_grid = center_px.1 + 0.5;
+            let r_clamped = r_grid.clamp(0.0, dim1 as f64);
+            let c_clamped = c_grid.clamp(0.0, dim2 as f64);
+            let pos = det.position([dim1, dim2], r_clamped, c_clamped);
+            let dr = r_grid - r_clamped;
+            let dc = c_grid - c_clamped;
+            if dr == 0.0 && dc == 0.0 {
+                (pos[1], pos[2])
+            } else {
+                let op = det.position_transform();
+                let [bp1, bp2] = det.base_effective_pixels([dim1, dim2]);
+                let (dr_b, dc_b) = inverse_delta(op, dr, dc);
+                (pos[1] + dr_b * bp1, pos[2] + dc_b * bp2)
+            }
+        }
+        None => (
+            center_iso.0 * p_min + 0.5 * pixel1,
+            center_iso.1 * p_min + 0.5 * pixel2,
+        ),
+    };
     let fine_w = options
         .search_half_width_px
         .map(|w| w.clamp(3, 24))
@@ -4669,6 +4696,46 @@ where
 
 // ---------- Step 6: Tilt / strip-detector fallback ----------
 
+struct GridPeaks<'a> {
+    op: DetectorTransform,
+    pitches: [f64; 2],
+    peaks: Cow<'a, [(f64, f64)]>,
+}
+
+/// Transform logical-frame peaks and pixel pitches into the detector's base
+/// physical grid frame for 5D/extreme-tilt grid search, borrowing the input
+/// slice directly when no transform is active.
+fn prepare_grid_peaks<'a>(
+    strong_peaks: &'a [(f64, f64)],
+    dim1: usize,
+    dim2: usize,
+    pixel1: f64,
+    pixel2: f64,
+    detector: Option<&Arc<Detector>>,
+) -> GridPeaks<'a> {
+    let (op, pitches) = match detector {
+        Some(det) => (
+            det.position_transform(),
+            det.base_effective_pixels([dim1, dim2]),
+        ),
+        None => (DetectorTransform::Identity, [pixel1, pixel2]),
+    };
+    let peaks = if op == DetectorTransform::Identity {
+        Cow::Borrowed(strong_peaks)
+    } else {
+        Cow::Owned(
+            strong_peaks
+                .iter()
+                .map(|&(d1, d2)| {
+                    let (_, rb, cb) = inverse_grid_point(op, [dim1, dim2], d1 + 0.5, d2 + 0.5);
+                    (rb - 0.5, cb - 0.5)
+                })
+                .collect(),
+        )
+    };
+    GridPeaks { op, pitches, peaks }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn try_grid_fallback<F>(
@@ -4706,8 +4773,18 @@ where
     }
 
     let strong_peaks: &[(f64, f64)] = &peaks[..peaks.len().min(800)];
-    let cx = strong_peaks.iter().map(|p| p.0).sum::<f64>() / strong_peaks.len() as f64;
-    let cy = strong_peaks.iter().map(|p| p.1).sum::<f64>() / strong_peaks.len() as f64;
+    let grid = prepare_grid_peaks(
+        strong_peaks,
+        dim1,
+        dim2,
+        pixel1,
+        pixel2,
+        options.detector.as_ref(),
+    );
+    let [grid_p1, grid_p2] = grid.pitches;
+    let grid_peaks: &[(f64, f64)] = &grid.peaks;
+    let cx = grid_peaks.iter().map(|p| p.0).sum::<f64>() / grid_peaks.len() as f64;
+    let cy = grid_peaks.iter().map(|p| p.1).sum::<f64>() / grid_peaks.len() as f64;
 
     let (grid_d_min, grid_d_max, grid_d_steps) = match options.starting_distance {
         Some(d0) if d0.is_finite() && d0 > 0.0 => {
@@ -4746,13 +4823,13 @@ where
     let (mut candidates, beam_candidates) = rayon::join(
         || {
             grid_search_top_k(
-                strong_peaks,
+                grid_peaks,
                 cx,
                 cy,
                 calibrant,
                 wavelength_m,
-                pixel1,
-                pixel2,
+                grid_p1,
+                grid_p2,
                 &grid_opts,
             )
         },
@@ -4763,19 +4840,23 @@ where
                 let mut beam_opts = grid_opts.clone();
                 beam_opts.poni_grid_steps = 9;
                 grid_search_top_k_beam_centered(
-                    strong_peaks,
+                    grid_peaks,
                     cx,
                     cy,
                     calibrant,
                     wavelength_m,
-                    pixel1,
-                    pixel2,
+                    grid_p1,
+                    grid_p2,
                     &beam_opts,
                 )
             }
         },
     );
     candidates.extend(beam_candidates);
+    for cand in &mut candidates {
+        cand.poni.pixel1 = pixel1;
+        cand.poni.pixel2 = pixel2;
+    }
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -4994,6 +5075,21 @@ where
     }
 
     let strong_peaks: &[(f64, f64)] = &peaks[..peaks.len().min(800)];
+    let grid = prepare_grid_peaks(
+        strong_peaks,
+        dim1,
+        dim2,
+        pixel1,
+        pixel2,
+        options.detector.as_ref(),
+    );
+    let [grid_p1, grid_p2] = grid.pitches;
+    let (base_dim1, base_dim2) = if swaps_axes(grid.op) {
+        (dim2, dim1)
+    } else {
+        (dim1, dim2)
+    };
+    let grid_peaks: &[(f64, f64)] = &grid.peaks;
 
     let (grid_d_min, grid_d_max, grid_d_steps) = match options.starting_distance {
         Some(d0) if d0.is_finite() && d0 > 0.0 => {
@@ -5024,16 +5120,20 @@ where
         top_k: 60,
     };
 
-    let candidates = grid_search_top_k_extreme_tilt(
-        strong_peaks,
-        dim1,
-        dim2,
+    let mut candidates = grid_search_top_k_extreme_tilt(
+        grid_peaks,
+        base_dim1,
+        base_dim2,
         calibrant,
         wavelength_m,
-        pixel1,
-        pixel2,
+        grid_p1,
+        grid_p2,
         &grid_opts,
     );
+    for cand in &mut candidates {
+        cand.poni.pixel1 = pixel1;
+        cand.poni.pixel2 = pixel2;
+    }
     if candidates.is_empty() {
         return Ok(None);
     }
