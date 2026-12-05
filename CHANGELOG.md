@@ -5,6 +5,29 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.4] - 2026-12-05
+
+### Fixed
+
+- **Transformed and oriented `Detector` models in image calibration** (#106):
+  - Added dihedral grid-transform and base-pitch helpers (`position_transform`,
+    `base_effective_pixels`, `inverse_grid_point`, `forward_grid_point`,
+    `forward_delta`, `inverse_delta`) in `src/detector.rs` so
+    `auto_calibrate_image`, `refine_image`, and `extract_ring_peaks` work
+    consistently across all 8 `DetectorTransform`s and all pyFAI orientations
+    (`1..=4`), including rotated/flipped non-uniform detectors such as
+    `Jungfrau 500k`, binned detectors, and non-square `PixelMap::Corners`
+    models.
+  - Anchored off-detector bootstrap PONI estimates at the clamped
+    `Detector::position` with extrapolated base-axis overshoot to preserve
+    inter-ASIC/module gaps, mapped radial search vectors and 5D/extreme-tilt
+    grid peaks into the base detector frame, and evaluated `refine_image` /
+    outer-ring extension shift guards in base effective pixel units.
+- **Flaky Windows concurrency test in `src/batch.rs`** (#107):
+  - Synchronized the first worker wave in
+    `batch::tests::map_in_pools_applies_the_requested_split` with a `Condvar`
+    gate instead of a fixed `30 ms` sleep.
+
 ## [0.20.3] - 2026-12-02
 
 ### Fixed
