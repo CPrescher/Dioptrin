@@ -15,10 +15,10 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLArgumentBuffersTier, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
-    MTLMathMode, MTLResourceOptions, MTLSize,
+    MTLMathMode, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 use rayon::prelude::*;
 
@@ -37,7 +37,9 @@ const FRAMES_PER_LAUNCH: u32 = 256;
 const PARALLEL_STAGE_THRESHOLD: usize = 65_536;
 /// Target tile staging size per pipeline slot (192 MiB: holds 4 Eiger 9M f32 frames).
 const SLOT_BYTES: usize = 192 << 20;
-/// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for 2D).
+/// Maximum average entries per bin that prefer `Layout::Thread` (1 thread/bin, ideal for sparse fine 2D cakes).
+pub(super) const THREAD_MAX_ENTRIES_PER_BIN: usize = 10;
+/// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for coarse 2D).
 const SUBWARP_MAX_ENTRIES_PER_BIN: usize = 256;
 /// Maximum average entries per bin that still prefer `Layout::Warp` over `Layout::Block`.
 const WARP_MAX_ENTRIES_PER_BIN: usize = 5000;
@@ -140,6 +142,7 @@ impl<T: ?Sized> std::ops::Deref for MetalHandle<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PixelKind {
     F32,
+    F64,
     U16,
     U32,
     I32,
@@ -149,6 +152,7 @@ impl PixelKind {
     fn kernel_name(self) -> &'static str {
         match self {
             Self::F32 => "integrate_f32",
+            Self::F64 => "integrate_f64",
             Self::U16 => "integrate_u16",
             Self::U32 => "integrate_u32",
             Self::I32 => "integrate_i32",
@@ -158,6 +162,7 @@ impl PixelKind {
     fn elem_bytes(self) -> usize {
         match self {
             Self::F32 => size_of::<f32>(),
+            Self::F64 => size_of::<f64>(),
             Self::U16 => size_of::<u16>(),
             Self::U32 => size_of::<u32>(),
             Self::I32 => size_of::<i32>(),
@@ -170,6 +175,7 @@ pub(super) enum Layout {
     Block,
     Warp,
     SubWarp,
+    Thread,
 }
 
 impl Layout {
@@ -178,6 +184,7 @@ impl Layout {
             Self::Block => 1,
             Self::Warp => 4,
             Self::SubWarp => 16,
+            Self::Thread => 128,
         }
     }
 
@@ -187,6 +194,7 @@ impl Layout {
             Self::Block => "block",
             Self::Warp => "warp",
             Self::SubWarp => "subwarp",
+            Self::Thread => "thread",
         }
     }
 }
@@ -199,6 +207,7 @@ struct PipelineKey {
     frames_per_tg: u32,
     weighted: bool,
     with_variance: bool,
+    ptr_table: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -226,6 +235,7 @@ pub(super) struct Device {
     /// binding works even when the caller's logical byte length is not a
     /// multiple of `PAGE_SIZE` (the underlying Metal buffer is page-padded).
     shared_allocs: Mutex<HashMap<usize, Arc<MetalHandle<dyn MTLBuffer>>>>,
+    supports_ptr_table: bool,
     pub(super) info: MetalInfo,
     #[allow(dead_code)]
     pub(super) compile_ms: f64,
@@ -250,6 +260,7 @@ impl Device {
         let acc_mode = key.acc_mode;
         let bins_per_tg = key.bins_per_tg;
         let frames_per_tg = key.frames_per_tg;
+        let ptr_table = key.ptr_table;
         // SAFETY: pointers are valid for the duration of the calls and match the declared MTLDataType.
         unsafe {
             constants.setConstantValue_type_atIndex(
@@ -276,6 +287,11 @@ impl Device {
                 NonNull::from(&frames_per_tg).cast::<c_void>(),
                 MTLDataType::UInt,
                 4,
+            );
+            constants.setConstantValue_type_atIndex(
+                NonNull::from(&ptr_table).cast::<c_void>(),
+                MTLDataType::Bool,
+                5,
             );
         }
 
@@ -576,6 +592,13 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
         .map_err(|e| format!("failed to compile Metal kernels: {e}"))?;
     let compile_ms = start.elapsed().as_secs_f64() * 1_000.0;
 
+    let supports_gpu_address = mtl_device
+        .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
+        .is_some_and(|probe| probe.respondsToSelector(sel!(gpuAddress)));
+    let supports_ptr_table = info.has_unified_memory == Some(true)
+        && mtl_device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
+        && supports_gpu_address;
+
     info.available = true;
     info.reason = None;
     Ok(Device {
@@ -585,6 +608,7 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
         pipelines: Mutex::new(HashMap::new()),
         bslz4_pipelines: Mutex::new(HashMap::new()),
         shared_allocs: Mutex::new(HashMap::new()),
+        supports_ptr_table,
         info: info.clone(),
         compile_ms,
     })
@@ -767,7 +791,9 @@ fn with_table_2d<R>(
 
 fn choose_layout(entries: u32, bins: u32, allow_subwarp: bool) -> Layout {
     let avg = (entries as usize) / (bins as usize).max(1);
-    if allow_subwarp && avg <= SUBWARP_MAX_ENTRIES_PER_BIN {
+    if allow_subwarp && avg <= THREAD_MAX_ENTRIES_PER_BIN {
+        Layout::Thread
+    } else if allow_subwarp && avg <= SUBWARP_MAX_ENTRIES_PER_BIN {
         Layout::SubWarp
     } else if avg <= WARP_MAX_ENTRIES_PER_BIN {
         Layout::Warp
@@ -877,6 +903,33 @@ impl Scratch {
 /// Raw per-frame `(intensity, optional_errors)` output before wrapping into 1D/2D results.
 type RawFrameResults = Vec<(Vec<f64>, Option<Vec<f64>>)>;
 
+enum InputBinding<'a> {
+    Contiguous {
+        buf: &'a ProtocolObject<dyn MTLBuffer>,
+        offset: usize,
+    },
+    PtrTable {
+        addrs: &'a [u64],
+        resources: &'a [Arc<MetalHandle<dyn MTLBuffer>>],
+    },
+}
+
+fn register_read_resources(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    resources: &[Arc<MetalHandle<dyn MTLBuffer>>],
+) {
+    let mut seen: Vec<usize> = Vec::new();
+    for buf in resources {
+        let mtl_buf: &ProtocolObject<dyn MTLBuffer> = buf;
+        let ptr = std::ptr::from_ref(mtl_buf) as usize;
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            let res: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(mtl_buf);
+            encoder.useResource_usage(res, MTLResourceUsage::Read);
+        }
+    }
+}
+
 /// Shared execution engine for both `Metal1dPlan` and `Metal2dPlan`.
 pub(super) struct Engine {
     device: Arc<Device>,
@@ -951,6 +1004,7 @@ impl Engine {
             frames_per_tg: 8,
             weighted,
             with_variance: false,
+            ptr_table: false,
         })?;
 
         Ok(Self {
@@ -999,8 +1053,7 @@ impl Engine {
         &self,
         cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
         pixel: PixelKind,
-        input_buf: &ProtocolObject<dyn MTLBuffer>,
-        input_offset: usize,
+        input: InputBinding<'_>,
         output_buf: &ProtocolObject<dyn MTLBuffer>,
         num_frames: u32,
         errors: bool,
@@ -1009,6 +1062,7 @@ impl Engine {
         let layout = layout_override.unwrap_or(self.layout);
         let acc_mode = self.precision.acc_mode();
         let frames_per_tg = if acc_mode == 0 || !errors { 8u32 } else { 4u32 };
+        let ptr_table = matches!(input, InputBinding::PtrTable { .. });
         let pipeline = self.device.pipeline(PipelineKey {
             pixel,
             acc_mode,
@@ -1016,6 +1070,7 @@ impl Engine {
             frames_per_tg,
             weighted: self.weighted,
             with_variance: errors,
+            ptr_table,
         })?;
 
         let encoder = cmd_buf
@@ -1028,12 +1083,33 @@ impl Engine {
             bins: self.bins as u32,
             num_frames,
         };
+        let dummy_addr = 0u64;
         // SAFETY: buffers are alive until command buffer finishes; indices match kernels.metal.
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(&*self.rows), 0, 0);
             encoder.setBuffer_offset_atIndex(Some(&*self.columns), 0, 1);
             encoder.setBuffer_offset_atIndex(Some(&*self.weights), 0, 2);
-            encoder.setBuffer_offset_atIndex(Some(input_buf), input_offset, 3);
+            match input {
+                InputBinding::Contiguous { buf, offset } => {
+                    encoder.setBuffer_offset_atIndex(Some(buf), offset, 3);
+                    encoder.setBytes_length_atIndex(
+                        NonNull::from(&dummy_addr).cast::<c_void>(),
+                        size_of::<u64>(),
+                        6,
+                    );
+                }
+                InputBinding::PtrTable { addrs, resources } => {
+                    debug_assert_eq!(addrs.len(), num_frames as usize);
+                    debug_assert!(std::mem::size_of_val(addrs) <= 4096);
+                    encoder.setBuffer_offset_atIndex(Some(&*self.rows), 0, 3);
+                    encoder.setBytes_length_atIndex(
+                        NonNull::new(addrs.as_ptr() as *mut c_void).unwrap(),
+                        std::mem::size_of_val(addrs),
+                        6,
+                    );
+                    register_read_resources(&encoder, resources);
+                }
+            }
             encoder.setBuffer_offset_atIndex(Some(output_buf), 0, 4);
             encoder.setBytes_length_atIndex(
                 NonNull::from(&params).cast::<c_void>(),
@@ -1078,78 +1154,73 @@ impl Engine {
         let parallel = frame_count * bins >= 32_768;
 
         if let Some(err_slice) = out_errors {
-            if parallel {
-                out_intensity
-                    .par_chunks_exact_mut(bins)
-                    .zip(err_slice.par_chunks_exact_mut(bins))
-                    .enumerate()
-                    .for_each(|(f, (int_row, err_row))| {
-                        let base = f * bins * 4;
-                        for b in 0..bins {
-                            let d = den[b];
-                            if d == 0.0 {
-                                int_row[b] = 0.0;
-                                err_row[b] = 0.0;
-                            } else {
-                                let i = base + b * 4;
-                                let sig = raw[i] as f64 + raw[i + 1] as f64;
-                                let var = raw[i + 2] as f64 + raw[i + 3] as f64;
-                                int_row[b] = sig / d;
-                                err_row[b] = var.max(0.0).sqrt() / d.abs();
-                            }
-                        }
-                    });
-            } else {
-                for f in 0..frame_count {
-                    let base = f * bins * 4;
-                    let int_row = &mut out_intensity[f * bins..(f + 1) * bins];
-                    let err_row = &mut err_slice[f * bins..(f + 1) * bins];
-                    for b in 0..bins {
-                        let d = den[b];
-                        if d == 0.0 {
-                            int_row[b] = 0.0;
-                            err_row[b] = 0.0;
-                        } else {
-                            let i = base + b * 4;
-                            let sig = raw[i] as f64 + raw[i + 1] as f64;
-                            let var = raw[i + 2] as f64 + raw[i + 3] as f64;
-                            int_row[b] = sig / d;
-                            err_row[b] = var.max(0.0).sqrt() / d.abs();
-                        }
-                    }
-                }
-            }
-        } else if parallel {
-            out_intensity
-                .par_chunks_exact_mut(bins)
-                .enumerate()
-                .for_each(|(f, int_row)| {
-                    let base = f * bins * 2;
-                    for b in 0..bins {
-                        let d = den[b];
-                        if d == 0.0 {
-                            int_row[b] = 0.0;
-                        } else {
-                            let i = base + b * 2;
-                            let sig = raw[i] as f64 + raw[i + 1] as f64;
-                            int_row[b] = sig / d;
-                        }
-                    }
-                });
-        } else {
-            for f in 0..frame_count {
-                let base = f * bins * 2;
-                let int_row = &mut out_intensity[f * bins..(f + 1) * bins];
+            let frame_stride = bins * 4;
+            let fill_row = |(frame_raw, (int_row, err_row)): (&[f32], (&mut [f64], &mut [f64]))| {
                 for b in 0..bins {
-                    let d = den[b];
-                    if d == 0.0 {
-                        int_row[b] = 0.0;
-                    } else {
-                        let i = base + b * 2;
-                        let sig = raw[i] as f64 + raw[i + 1] as f64;
-                        int_row[b] = sig / d;
-                    }
+                    let (y, e) = convert_bin_err(frame_raw, b, den[b]);
+                    int_row[b] = y;
+                    err_row[b] = e;
                 }
+            };
+            if parallel {
+                raw.par_chunks_exact(frame_stride)
+                    .zip(
+                        out_intensity
+                            .par_chunks_exact_mut(bins)
+                            .zip(err_slice.par_chunks_exact_mut(bins)),
+                    )
+                    .for_each(fill_row);
+            } else {
+                raw.chunks_exact(frame_stride)
+                    .zip(
+                        out_intensity
+                            .chunks_exact_mut(bins)
+                            .zip(err_slice.chunks_exact_mut(bins)),
+                    )
+                    .for_each(fill_row);
+            }
+        } else {
+            let frame_stride = bins * 2;
+            let fill_row = |(frame_raw, int_row): (&[f32], &mut [f64])| {
+                for b in 0..bins {
+                    int_row[b] = convert_bin(frame_raw, b, den[b]);
+                }
+            };
+            if parallel {
+                raw.par_chunks_exact(frame_stride)
+                    .zip(out_intensity.par_chunks_exact_mut(bins))
+                    .for_each(fill_row);
+            } else {
+                raw.chunks_exact(frame_stride)
+                    .zip(out_intensity.chunks_exact_mut(bins))
+                    .for_each(fill_row);
+            }
+        }
+    }
+
+    fn drain_output_into_vecs(
+        &self,
+        output_buf: &ProtocolObject<dyn MTLBuffer>,
+        frame_count: usize,
+        errors: bool,
+        out: &mut RawFrameResults,
+    ) {
+        let stride = if errors { 4usize } else { 2usize };
+        let per_frame = self.bins * stride;
+        let total_floats = frame_count * per_frame;
+        // SAFETY: `output_buf` is StorageModeShared and GPU execution has completed.
+        let raw = unsafe {
+            std::slice::from_raw_parts(output_buf.contents().as_ptr().cast::<f32>(), total_floats)
+        };
+        let den = &self.denominator;
+        if frame_count * self.bins >= 32_768 {
+            out.par_extend(
+                raw.par_chunks_exact(per_frame)
+                    .map(|frame_raw| drain_frame_into_vecs(frame_raw, den, errors)),
+            );
+        } else {
+            for frame_raw in raw.chunks_exact(per_frame) {
+                out.push(drain_frame_into_vecs(frame_raw, den, errors));
             }
         }
     }
@@ -1172,21 +1243,57 @@ impl Engine {
         mut out_errors: Option<&mut [f64]>,
         layout_override: Option<Layout>,
     ) -> Result<(), MetalError> {
+        let errors = out_errors.is_some();
+        let bins = self.bins;
+        self.run_with_sink(
+            frames,
+            stacked,
+            errors,
+            layout_override,
+            |prev_off, prev_count, output_buf| {
+                let s_int = &mut out_intensity[prev_off * bins..(prev_off + prev_count) * bins];
+                let s_err = out_errors
+                    .as_deref_mut()
+                    .map(|e| &mut e[prev_off * bins..(prev_off + prev_count) * bins]);
+                self.drain_output(output_buf, prev_count, errors, s_int, s_err);
+            },
+        )
+    }
+
+    fn run_with_sink(
+        &self,
+        frames: Frames<'_, '_>,
+        stacked: bool,
+        errors: bool,
+        layout_override: Option<Layout>,
+        mut drain: impl FnMut(usize, usize, &ProtocolObject<dyn MTLBuffer>),
+    ) -> Result<(), MetalError> {
         let total = frames
             .count(self.pixels, stacked)
             .map_err(MetalError::InvalidInput)?;
         if total == 0 {
             return Ok(());
         }
-        let errors = out_errors.is_some();
-        let pixel_kind = match frames {
-            Frames::F64(_) | Frames::F32(_) => PixelKind::F32,
+        let is_f64 = matches!(frames, Frames::F64(_));
+        let native_pixel_kind = match frames {
+            Frames::F64(_) => PixelKind::F64,
+            Frames::F32(_) => PixelKind::F32,
             Frames::U16(_) => PixelKind::U16,
             Frames::U32(_) => PixelKind::U32,
             Frames::I32(_) => PixelKind::I32,
         };
-        let elem_bytes = pixel_kind.elem_bytes();
+        let staging_pixel_kind = if is_f64 {
+            PixelKind::F32
+        } else {
+            native_pixel_kind
+        };
+        let elem_bytes = staging_pixel_kind.elem_bytes();
         let tile = self.tile_frames(total, elem_bytes);
+        let f64_frame_bytes = self.pixels.saturating_mul(size_of::<f64>());
+        let allow_f64_contig = total >= 2
+            && (f64_frame_bytes <= 16 * 1024 * 1024
+                || self.entries.saturating_mul(2) <= self.pixels.saturating_mul(5));
+        let allow_f64_ptr_table = total >= 2 && f64_frame_bytes <= 16 * 1024 * 1024;
         let out_stride_bytes = if errors { 4 } else { 2 } * size_of::<f32>();
 
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1199,7 +1306,7 @@ impl Engine {
             slot_idx: usize,
             start_frame: usize,
             count: usize,
-            _keep_alive: Option<Arc<MetalHandle<dyn MTLBuffer>>>,
+            _keep_alive: Vec<Arc<MetalHandle<dyn MTLBuffer>>>,
             waited: bool,
         }
 
@@ -1234,17 +1341,45 @@ impl Engine {
             let out_bytes = count * self.bins * out_stride_bytes;
             let in_bytes = count * self.pixels * elem_bytes;
 
-            let zero_copy = if stacked || total == 1 {
+            let zero_copy_contig = if !is_f64 || allow_f64_contig {
                 frames
-                    .contiguous_bytes(offset, count, self.pixels)
+                    .contiguous_bytes(offset, count, self.pixels, stacked)
                     .and_then(|(ptr, len)| self.device.try_zero_copy_buffer(ptr, len))
+            } else {
+                None
+            };
+
+            let allow_ptr_table = zero_copy_contig.is_none()
+                && !stacked
+                && count > 1
+                && self.device.supports_ptr_table
+                && if is_f64 {
+                    allow_f64_ptr_table
+                } else {
+                    self.pixels * elem_bytes <= 8 * 1024 * 1024 || total <= tile
+                };
+            let zero_copy_list = if allow_ptr_table {
+                let spans = frames.frame_byte_spans(offset, count, self.pixels);
+                let mut addrs = Vec::with_capacity(count);
+                let mut bufs = Vec::with_capacity(count);
+                let mut ok = true;
+                for (ptr, len) in spans {
+                    if let Some((buf, off)) = self.device.try_zero_copy_buffer(ptr, len) {
+                        addrs.push(buf.gpuAddress() + off as u64);
+                        bufs.push(buf);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok.then_some((addrs, bufs))
             } else {
                 None
             };
 
             let slot = &mut scratch.slots[slot_idx];
             slot.ensure_output(&self.device, out_bytes)?;
-            if zero_copy.is_none() {
+            if zero_copy_contig.is_none() && zero_copy_list.is_none() {
                 slot.ensure_input(&self.device, in_bytes)?;
                 let dst = slot.input_buf.as_ref().unwrap().contents().as_ptr();
                 stage_frames_into(frames, stacked, offset, count, self.pixels, dst);
@@ -1254,33 +1389,48 @@ impl Engine {
                 MetalError::Device("failed to create Metal command buffer".into())
             })?;
 
-            let kept_zc = match zero_copy {
-                Some((zc_buf, zc_off)) => {
-                    self.encode_integrate(
-                        &cmd_buf,
-                        pixel_kind,
-                        &zc_buf,
-                        zc_off,
-                        slot.output_buf.as_ref().unwrap(),
-                        count as u32,
-                        errors,
-                        layout_override,
-                    )?;
-                    Some(zc_buf)
-                }
-                None => {
-                    self.encode_integrate(
-                        &cmd_buf,
-                        pixel_kind,
-                        slot.input_buf.as_ref().unwrap(),
-                        0,
-                        slot.output_buf.as_ref().unwrap(),
-                        count as u32,
-                        errors,
-                        layout_override,
-                    )?;
-                    None
-                }
+            let keep_alive = if let Some((zc_buf, zc_off)) = zero_copy_contig {
+                self.encode_integrate(
+                    &cmd_buf,
+                    native_pixel_kind,
+                    InputBinding::Contiguous {
+                        buf: &zc_buf,
+                        offset: zc_off,
+                    },
+                    slot.output_buf.as_ref().unwrap(),
+                    count as u32,
+                    errors,
+                    layout_override,
+                )?;
+                vec![zc_buf]
+            } else if let Some((addrs, bufs)) = zero_copy_list {
+                self.encode_integrate(
+                    &cmd_buf,
+                    native_pixel_kind,
+                    InputBinding::PtrTable {
+                        addrs: &addrs,
+                        resources: &bufs,
+                    },
+                    slot.output_buf.as_ref().unwrap(),
+                    count as u32,
+                    errors,
+                    layout_override,
+                )?;
+                bufs
+            } else {
+                self.encode_integrate(
+                    &cmd_buf,
+                    staging_pixel_kind,
+                    InputBinding::Contiguous {
+                        buf: slot.input_buf.as_ref().unwrap(),
+                        offset: 0,
+                    },
+                    slot.output_buf.as_ref().unwrap(),
+                    count as u32,
+                    errors,
+                    layout_override,
+                )?;
+                Vec::new()
             };
             cmd_buf.commit();
 
@@ -1289,22 +1439,15 @@ impl Engine {
                 slot_idx,
                 start_frame: offset,
                 count,
-                _keep_alive: kept_zc,
+                _keep_alive: keep_alive,
                 waited: false,
             };
             if let Some(prev) = pending.replace(next_tile) {
                 let (prev_slot, prev_off, prev_count) = prev.wait()?;
-                let s_int =
-                    &mut out_intensity[prev_off * self.bins..(prev_off + prev_count) * self.bins];
-                let s_err = out_errors
-                    .as_deref_mut()
-                    .map(|e| &mut e[prev_off * self.bins..(prev_off + prev_count) * self.bins]);
-                self.drain_output(
-                    scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
+                drain(
+                    prev_off,
                     prev_count,
-                    errors,
-                    s_int,
-                    s_err,
+                    scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
                 );
             }
 
@@ -1314,16 +1457,10 @@ impl Engine {
 
         if let Some(prev) = pending {
             let (prev_slot, prev_off, prev_count) = prev.wait()?;
-            let s_int =
-                &mut out_intensity[prev_off * self.bins..(prev_off + prev_count) * self.bins];
-            let s_err = out_errors
-                .map(|e| &mut e[prev_off * self.bins..(prev_off + prev_count) * self.bins]);
-            self.drain_output(
-                scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
+            drain(
+                prev_off,
                 prev_count,
-                errors,
-                s_int,
-                s_err,
+                scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
             );
         }
 
@@ -1342,10 +1479,11 @@ impl Engine {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let mut intensity = vec![0.0_f64; total * self.bins];
-        let mut errs = errors.then(|| vec![0.0_f64; total * self.bins]);
-        self.run_into(frames, stacked, &mut intensity, errs.as_deref_mut())?;
-        Ok(split_results(intensity, errs, total, self.bins))
+        let mut out = Vec::with_capacity(total);
+        self.run_with_sink(frames, stacked, errors, None, |_, count, output_buf| {
+            self.drain_output_into_vecs(output_buf, count, errors, &mut out);
+        })?;
+        Ok(out)
     }
 
     pub(super) fn run_1d(
@@ -1373,10 +1511,27 @@ impl Engine {
         out_intensity: &mut [f64],
         mut out_errors: Option<&mut [f64]>,
     ) -> Result<(), MetalError> {
+        let errors = out_errors.is_some();
+        let bins = self.bins;
+        self.run_bslz4_with_sink(chunks, dtype, errors, |offset, count, output_buf| {
+            let s_int = &mut out_intensity[offset * bins..(offset + count) * bins];
+            let s_err = out_errors
+                .as_deref_mut()
+                .map(|e| &mut e[offset * bins..(offset + count) * bins]);
+            self.drain_output(output_buf, count, errors, s_int, s_err);
+        })
+    }
+
+    fn run_bslz4_with_sink(
+        &self,
+        chunks: &[&[u8]],
+        dtype: Bslz4Dtype,
+        errors: bool,
+        mut drain: impl FnMut(usize, usize, &ProtocolObject<dyn MTLBuffer>),
+    ) -> Result<(), MetalError> {
         if chunks.is_empty() {
             return Ok(());
         }
-        let errors = out_errors.is_some();
         let elem_bytes = dtype.elem_bytes();
         let pixel_kind = match dtype {
             Bslz4Dtype::U16 => PixelKind::U16,
@@ -1513,8 +1668,10 @@ impl Engine {
             self.encode_integrate(
                 &cmd_buf,
                 pixel_kind,
-                slot.bslz4_decoded_buf.as_ref().unwrap(),
-                0,
+                InputBinding::Contiguous {
+                    buf: slot.bslz4_decoded_buf.as_ref().unwrap(),
+                    offset: 0,
+                },
                 slot.output_buf.as_ref().unwrap(),
                 count as u32,
                 errors,
@@ -1544,17 +1701,7 @@ impl Engine {
                 ));
             }
 
-            let s_int = &mut out_intensity[offset * self.bins..(offset + count) * self.bins];
-            let s_err = out_errors
-                .as_deref_mut()
-                .map(|e| &mut e[offset * self.bins..(offset + count) * self.bins]);
-            self.drain_output(
-                slot.output_buf.as_ref().unwrap(),
-                count,
-                errors,
-                s_int,
-                s_err,
-            );
+            drain(offset, count, slot.output_buf.as_ref().unwrap());
             offset += count;
         }
         Ok(())
@@ -1569,10 +1716,11 @@ impl Engine {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
-        let mut intensity = vec![0.0_f64; chunks.len() * self.bins];
-        let mut errs = errors.then(|| vec![0.0_f64; chunks.len() * self.bins]);
-        self.run_bslz4_into(chunks, dtype, &mut intensity, errs.as_deref_mut())?;
-        Ok(split_results(intensity, errs, chunks.len(), self.bins))
+        let mut out = Vec::with_capacity(chunks.len());
+        self.run_bslz4_with_sink(chunks, dtype, errors, |_, count, output_buf| {
+            self.drain_output_into_vecs(output_buf, count, errors, &mut out);
+        })?;
+        Ok(out)
     }
 
     pub(super) fn run_bslz4_1d(
@@ -1594,31 +1742,61 @@ impl Engine {
     }
 }
 
-fn split_results(
-    intensity: Vec<f64>,
-    errs: Option<Vec<f64>>,
-    total: usize,
-    bins: usize,
-) -> Vec<(Vec<f64>, Option<Vec<f64>>)> {
-    let mut out = Vec::with_capacity(total);
-    match errs {
-        Some(err_vec) => {
-            for f in 0..total {
-                let s = f * bins;
-                out.push((
-                    intensity[s..s + bins].to_vec(),
-                    Some(err_vec[s..s + bins].to_vec()),
-                ));
-            }
-        }
-        None => {
-            for f in 0..total {
-                let s = f * bins;
-                out.push((intensity[s..s + bins].to_vec(), None));
-            }
-        }
+#[inline(always)]
+fn convert_bin(frame_raw: &[f32], b: usize, d: f64) -> f64 {
+    if d == 0.0 {
+        0.0
+    } else {
+        let i = b * 2;
+        (frame_raw[i] as f64 + frame_raw[i + 1] as f64) / d
     }
-    out
+}
+
+#[inline(always)]
+fn convert_bin_err(frame_raw: &[f32], b: usize, d: f64) -> (f64, f64) {
+    if d == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let i = b * 4;
+        let sig = frame_raw[i] as f64 + frame_raw[i + 1] as f64;
+        let var = frame_raw[i + 2] as f64 + frame_raw[i + 3] as f64;
+        (sig / d, var.max(0.0).sqrt() / d.abs())
+    }
+}
+
+fn drain_frame_into_vecs(
+    frame_raw: &[f32],
+    den: &[f64],
+    errors: bool,
+) -> (Vec<f64>, Option<Vec<f64>>) {
+    let bins = den.len();
+    let mut intensity = Vec::with_capacity(bins);
+    if errors {
+        let mut err = Vec::with_capacity(bins);
+        let i_dst = intensity.spare_capacity_mut();
+        let e_dst = err.spare_capacity_mut();
+        for b in 0..bins {
+            let (y, e) = convert_bin_err(frame_raw, b, den[b]);
+            i_dst[b].write(y);
+            e_dst[b].write(e);
+        }
+        // SAFETY: every element in `0..bins` was initialized in the loop above.
+        unsafe {
+            intensity.set_len(bins);
+            err.set_len(bins);
+        }
+        (intensity, Some(err))
+    } else {
+        let i_dst = intensity.spare_capacity_mut();
+        for b in 0..bins {
+            i_dst[b].write(convert_bin(frame_raw, b, den[b]));
+        }
+        // SAFETY: every element in `0..bins` was initialized in the loop above.
+        unsafe {
+            intensity.set_len(bins);
+        }
+        (intensity, None)
+    }
 }
 
 fn stage_frames_into(

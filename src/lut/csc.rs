@@ -44,6 +44,66 @@ pub(crate) struct Sums {
     count: Vec<f64>,
 }
 
+/// Scratch histograms for one chunk of `fixed_results_batch4`.
+/// With `VAR`, signal and variance share one 64-byte `[f64; 8]` cache line per `(lane, bin)`.
+struct Batch4Chunk {
+    sig4: Vec<[f64; 4]>,
+    sv8: Vec<[f64; 8]>,
+}
+
+impl Batch4Chunk {
+    fn new(n: usize, var: bool) -> Self {
+        if var {
+            Self {
+                sig4: Vec::new(),
+                sv8: vec![[0.0; 8]; 4 * n],
+            }
+        } else {
+            Self {
+                sig4: vec![[0.0; 4]; 4 * n],
+                sv8: Vec::new(),
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.sig4.fill([0.0; 4]);
+        self.sv8.fill([0.0; 8]);
+    }
+}
+
+fn reduce_batch4_chunk<const VAR: bool>(
+    n: usize,
+    chunk: &Batch4Chunk,
+    sig_acc: &mut [[f64; 4]],
+    var_acc: &mut [[f64; 4]],
+) {
+    if VAR {
+        let sv = &chunk.sv8;
+        for b in 0..n {
+            let a0 = sv[b];
+            let a1 = sv[n + b];
+            let a2 = sv[2 * n + b];
+            let a3 = sv[3 * n + b];
+            for f in 0..4 {
+                sig_acc[b][f] += (a0[f] + a1[f]) + (a2[f] + a3[f]);
+                var_acc[b][f] += (a0[4 + f] + a1[4 + f]) + (a2[4 + f] + a3[4 + f]);
+            }
+        }
+    } else {
+        let sig = &chunk.sig4;
+        for b in 0..n {
+            let a0 = sig[b];
+            let a1 = sig[n + b];
+            let a2 = sig[2 * n + b];
+            let a3 = sig[3 * n + b];
+            for f in 0..4 {
+                sig_acc[b][f] += (a0[f] + a1[f]) + (a2[f] + a3[f]);
+            }
+        }
+    }
+}
+
 /// Bin-oriented resident-frame execution in exactly the fixed CSC reduction
 /// order. Rows retain the original chunk and pixel-modulo-four lanes.
 pub(crate) struct FixedRows {
@@ -346,13 +406,14 @@ impl Csc {
     }
 
     /// 4-frame SIMD-tiled fixed-mask 1D integration. Reads the CSC table once
-    /// per 4 frames and accumulates `[f64; 4]` per bin/lane in the exact same
-    /// chunk and lane reduction order as 1-frame `fixed_results` (bit-identical).
+    /// per 4 frames and accumulates per bin/lane in the exact same chunk and
+    /// lane reduction order as 1-frame `fixed_results` (bit-identical).
     pub(super) fn fixed_results_batch4<const VAR: bool, P: Pixel>(
         &self,
         signals: [&[P]; 4],
         pixels: &[u32],
         normalization: &[f64],
+        parallel_chunks: bool,
     ) -> [(Vec<f64>, Vec<f64>); 4] {
         for s in signals {
             assert_eq!(s.len() + 1, self.ptr.len());
@@ -366,111 +427,34 @@ impl Csc {
         } else {
             Vec::new()
         };
-        let mut chunk_sig = vec![[0.0f64; 4]; 4 * n];
-        let mut chunk_var = if VAR {
-            vec![[0.0f64; 4]; 4 * n]
+
+        let bytes_per_chunk = n.saturating_mul(4 * if VAR { 64 } else { 32 });
+        if parallel_chunks
+            && chunks > 1
+            && chunks.saturating_mul(bytes_per_chunk) <= 32 * 1024 * 1024
+        {
+            let partials: Vec<Batch4Chunk> = (0..chunks)
+                .into_par_iter()
+                .map(|i| {
+                    let mut chunk = Batch4Chunk::new(n, VAR);
+                    let pix_slice =
+                        &pixels[i * pixels.len() / chunks..(i + 1) * pixels.len() / chunks];
+                    self.run_batch4_chunk::<VAR, P>(signals, pix_slice, &mut chunk);
+                    chunk
+                })
+                .collect();
+            for chunk in &partials {
+                reduce_batch4_chunk::<VAR>(n, chunk, &mut sig_acc, &mut var_acc);
+            }
         } else {
-            Vec::new()
-        };
-
-        macro_rules! run_chunk {
-            ($bins:expr, $weights:expr, $weighted:expr, $pix_slice:expr) => {{
-                let ptr = self.ptr.as_ptr();
-                let bins = $bins.as_ptr();
-                let weights = $weights;
-                let s0 = signals[0].as_ptr();
-                let s1 = signals[1].as_ptr();
-                let s2 = signals[2].as_ptr();
-                let s3 = signals[3].as_ptr();
-                let cs = chunk_sig.as_mut_ptr();
-                let cv = chunk_var.as_mut_ptr();
-                for &pixel in $pix_slice {
-                    let p = pixel as usize;
-                    let x0 = (*s0.add(p)).to_f64();
-                    let x1 = (*s1.add(p)).to_f64();
-                    let x2 = (*s2.add(p)).to_f64();
-                    let x3 = (*s3.add(p)).to_f64();
-                    let xp0 = if VAR { x0.max(0.0) } else { 0.0 };
-                    let xp1 = if VAR { x1.max(0.0) } else { 0.0 };
-                    let xp2 = if VAR { x2.max(0.0) } else { 0.0 };
-                    let xp3 = if VAR { x3.max(0.0) } else { 0.0 };
-                    let lane = (p & 3) * n;
-                    let k0 = *ptr.add(p) as usize;
-                    let k1 = *ptr.add(p + 1) as usize;
-                    for k in k0..k1 {
-                        let b = *bins.add(k) as usize + lane;
-                        let dst_s = &mut *cs.add(b);
-                        if $weighted {
-                            let w = *weights.add(k);
-                            dst_s[0] = madd(w, x0, dst_s[0]);
-                            dst_s[1] = madd(w, x1, dst_s[1]);
-                            dst_s[2] = madd(w, x2, dst_s[2]);
-                            dst_s[3] = madd(w, x3, dst_s[3]);
-                            if VAR {
-                                let w2 = w * w;
-                                let dst_v = &mut *cv.add(b);
-                                dst_v[0] = madd(w2, xp0, dst_v[0]);
-                                dst_v[1] = madd(w2, xp1, dst_v[1]);
-                                dst_v[2] = madd(w2, xp2, dst_v[2]);
-                                dst_v[3] = madd(w2, xp3, dst_v[3]);
-                            }
-                        } else {
-                            dst_s[0] += x0;
-                            dst_s[1] += x1;
-                            dst_s[2] += x2;
-                            dst_s[3] += x3;
-                            if VAR {
-                                let dst_v = &mut *cv.add(b);
-                                dst_v[0] += xp0;
-                                dst_v[1] += xp1;
-                                dst_v[2] += xp2;
-                                dst_v[3] += xp3;
-                            }
-                        }
-                    }
+            let mut chunk = Batch4Chunk::new(n, VAR);
+            for i in 0..chunks {
+                if i > 0 {
+                    chunk.clear();
                 }
-            }};
-        }
-
-        for i in 0..chunks {
-            if i > 0 {
-                chunk_sig.fill([0.0; 4]);
-                if VAR {
-                    chunk_var.fill([0.0; 4]);
-                }
-            }
-            let pix_slice = &pixels[i * pixels.len() / chunks..(i + 1) * pixels.len() / chunks];
-            // SAFETY: CSC construction checks all bin indices and pixel pointers;
-            // all 4 signal slices are checked above to match `ptr.len() - 1`.
-            unsafe {
-                match (&self.bins, &self.weights) {
-                    (BinIndices::U16(b), Some(w)) => run_chunk!(b, w.as_ptr(), true, pix_slice),
-                    (BinIndices::U16(b), None) => {
-                        run_chunk!(b, std::ptr::null::<f64>(), false, pix_slice)
-                    }
-                    (BinIndices::U32(b), Some(w)) => run_chunk!(b, w.as_ptr(), true, pix_slice),
-                    (BinIndices::U32(b), None) => {
-                        run_chunk!(b, std::ptr::null::<f64>(), false, pix_slice)
-                    }
-                }
-            }
-            for b in 0..n {
-                let a0 = chunk_sig[b];
-                let a1 = chunk_sig[n + b];
-                let a2 = chunk_sig[2 * n + b];
-                let a3 = chunk_sig[3 * n + b];
-                for f in 0..4 {
-                    sig_acc[b][f] += (a0[f] + a1[f]) + (a2[f] + a3[f]);
-                }
-                if VAR {
-                    let v0 = chunk_var[b];
-                    let v1 = chunk_var[n + b];
-                    let v2 = chunk_var[2 * n + b];
-                    let v3 = chunk_var[3 * n + b];
-                    for f in 0..4 {
-                        var_acc[b][f] += (v0[f] + v1[f]) + (v2[f] + v3[f]);
-                    }
-                }
+                let pix_slice = &pixels[i * pixels.len() / chunks..(i + 1) * pixels.len() / chunks];
+                self.run_batch4_chunk::<VAR, P>(signals, pix_slice, &mut chunk);
+                reduce_batch4_chunk::<VAR>(n, &chunk, &mut sig_acc, &mut var_acc);
             }
         }
 
@@ -495,6 +479,97 @@ impl Csc {
             }
             (intensity, errors)
         })
+    }
+
+    fn run_batch4_chunk<const VAR: bool, P: Pixel>(
+        &self,
+        signals: [&[P]; 4],
+        pix_slice: &[u32],
+        chunk: &mut Batch4Chunk,
+    ) {
+        let n = self.nbins;
+        macro_rules! run_chunk {
+            ($bins:expr, $weights:expr, $weighted:expr) => {{
+                let ptr = self.ptr.as_ptr();
+                let bins = $bins.as_ptr();
+                let weights = $weights;
+                let s0 = signals[0].as_ptr();
+                let s1 = signals[1].as_ptr();
+                let s2 = signals[2].as_ptr();
+                let s3 = signals[3].as_ptr();
+                let cs4 = chunk.sig4.as_mut_ptr();
+                let csv8 = chunk.sv8.as_mut_ptr();
+                for &pixel in pix_slice {
+                    let p = pixel as usize;
+                    let x0 = (*s0.add(p)).to_f64();
+                    let x1 = (*s1.add(p)).to_f64();
+                    let x2 = (*s2.add(p)).to_f64();
+                    let x3 = (*s3.add(p)).to_f64();
+                    let lane = (p & 3) * n;
+                    let k0 = *ptr.add(p) as usize;
+                    let k1 = *ptr.add(p + 1) as usize;
+                    if VAR {
+                        let xp0 = if x0 > 0.0 { x0 } else { 0.0 };
+                        let xp1 = if x1 > 0.0 { x1 } else { 0.0 };
+                        let xp2 = if x2 > 0.0 { x2 } else { 0.0 };
+                        let xp3 = if x3 > 0.0 { x3 } else { 0.0 };
+                        for k in k0..k1 {
+                            let b = *bins.add(k) as usize + lane;
+                            let dst = &mut *csv8.add(b);
+                            if $weighted {
+                                let w = *weights.add(k);
+                                let w2 = w * w;
+                                dst[0] = madd(w, x0, dst[0]);
+                                dst[1] = madd(w, x1, dst[1]);
+                                dst[2] = madd(w, x2, dst[2]);
+                                dst[3] = madd(w, x3, dst[3]);
+                                dst[4] = madd(w2, xp0, dst[4]);
+                                dst[5] = madd(w2, xp1, dst[5]);
+                                dst[6] = madd(w2, xp2, dst[6]);
+                                dst[7] = madd(w2, xp3, dst[7]);
+                            } else {
+                                dst[0] += x0;
+                                dst[1] += x1;
+                                dst[2] += x2;
+                                dst[3] += x3;
+                                dst[4] += xp0;
+                                dst[5] += xp1;
+                                dst[6] += xp2;
+                                dst[7] += xp3;
+                            }
+                        }
+                    } else {
+                        for k in k0..k1 {
+                            let b = *bins.add(k) as usize + lane;
+                            let dst_s = &mut *cs4.add(b);
+                            if $weighted {
+                                let w = *weights.add(k);
+                                dst_s[0] = madd(w, x0, dst_s[0]);
+                                dst_s[1] = madd(w, x1, dst_s[1]);
+                                dst_s[2] = madd(w, x2, dst_s[2]);
+                                dst_s[3] = madd(w, x3, dst_s[3]);
+                            } else {
+                                dst_s[0] += x0;
+                                dst_s[1] += x1;
+                                dst_s[2] += x2;
+                                dst_s[3] += x3;
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        // SAFETY: CSC construction checks all bin indices and pixel pointers;
+        // all 4 signal slices are checked in `fixed_results_batch4` to match `ptr.len() - 1`.
+        unsafe {
+            match (&self.bins, &self.weights) {
+                (BinIndices::U16(b), Some(w)) => run_chunk!(b, w.as_ptr(), true),
+                (BinIndices::U16(b), None) => run_chunk!(b, std::ptr::null::<f64>(), false),
+                (BinIndices::U32(b), Some(w)) => run_chunk!(b, w.as_ptr(), true),
+                (BinIndices::U32(b), None) => run_chunk!(b, std::ptr::null::<f64>(), false),
+            }
+        }
     }
 
     fn fixed_chunks(&self, pixels: usize) -> usize {
@@ -1065,8 +1140,19 @@ mod fixed_partition_tests {
                 let s3: Vec<f64> = (0..npix).map(|p| ((p * 7) % 79) as f64 * 0.5).collect();
                 let signals = [s0.as_slice(), s1.as_slice(), s2.as_slice(), s3.as_slice()];
 
-                let batch_i = table.fixed_results_batch4::<false, _>(signals, &pixels, &norm);
-                let batch_p = table.fixed_results_batch4::<true, _>(signals, &pixels, &norm);
+                let batch_i =
+                    table.fixed_results_batch4::<false, _>(signals, &pixels, &norm, false);
+                let batch_p = table.fixed_results_batch4::<true, _>(signals, &pixels, &norm, false);
+                let batch_i_par =
+                    table.fixed_results_batch4::<false, _>(signals, &pixels, &norm, true);
+                let batch_p_par =
+                    table.fixed_results_batch4::<true, _>(signals, &pixels, &norm, true);
+                for f in 0..4 {
+                    assert_eq!(batch_i_par[f].0, batch_i[f].0);
+                    assert_eq!(batch_i_par[f].1, batch_i[f].1);
+                    assert_eq!(batch_p_par[f].0, batch_p[f].0);
+                    assert_eq!(batch_p_par[f].1, batch_p[f].1);
+                }
                 for f in 0..4 {
                     let ref_i = table.fixed_results::<false, false, _>(signals[f], &pixels, &norm);
                     let ref_p = table.fixed_results::<true, false, _>(signals[f], &pixels, &norm);

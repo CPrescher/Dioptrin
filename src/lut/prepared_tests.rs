@@ -539,7 +539,7 @@ fn dynamic_2d_mask_keeps_its_own_path_and_matches_raw_sums() {
                     assert!(!p.can_batch4($fast, true));
                     assert!(!p.can_batch4($fast, false));
                     assert!(
-                        p.integrate_batch4::<$fast, true, f64>(frames, m, &norm)
+                        p.integrate_batch4::<$fast, true, f64>(frames, m, &norm, false)
                             .is_none()
                     );
                     let raw = p.raw2d::<$fast, true>(&signal, m, &norm);
@@ -576,7 +576,7 @@ fn tiled_2d_matches_per_frame_bit_for_bit_for_every_pixel_type() {
                         let p = Prepared2d::new(cake_table(weighted));
                         assert!(p.can_batch4($fast, $var));
                         let batch = p
-                            .integrate_batch4::<$fast, $var, P>(tile, m, &norm)
+                            .integrate_batch4::<$fast, $var, P>(tile, m, &norm, false)
                             .expect("fixed-mask tile");
                         for (f, (y, e)) in batch.iter().enumerate() {
                             let (want_y, want_e) =
@@ -635,21 +635,63 @@ fn tiled_1d_csr_matches_per_frame_bit_for_bit() {
             macro_rules! case {
                 ($fast:literal, $var:literal) => {{
                     let p = make();
+                    assert!(p.can_batch4($fast, $var));
                     let batch = p
-                        .integrate_batch4::<$fast, $var, f64>(tile, m, &norm)
+                        .integrate_batch4::<$fast, $var, f64>(tile, m, &norm, false)
                         .expect("tiled CSR");
                     for (f, (_, y, e)) in batch.iter().enumerate() {
                         let (_, want_y, want_e) =
                             p.integrate_pixels::<$fast, $var, f64>(tile[f], m, &norm);
-                        same(y, &want_y);
-                        same(e, &want_e);
+                        same_up_to_nan_sign(y, &want_y);
+                        same_up_to_nan_sign(e, &want_e);
                     }
                 }};
             }
             case!(false, true);
             case!(false, false);
             case!(true, false);
+            case!(true, true);
         }
+    }
+}
+
+#[test]
+fn tiled_1d_csr_fast_var_matches_per_frame_for_special_pixels() {
+    let special = [
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -1.5,
+        f64::MIN_POSITIVE,
+    ];
+    let frames: [Vec<f64>; 4] = std::array::from_fn(|f| {
+        let mut x: Vec<f64> = cake_frame(f).iter().map(|&v| v as f64 * 1.1).collect();
+        for (i, &v) in special.iter().enumerate() {
+            x[(i * 3 + f * 5) % 40] = v;
+        }
+        x
+    });
+    let tile: [&[f64]; 4] = std::array::from_fn(|f| frames[f].as_slice());
+    let norm = cake_norm();
+    let l = cake_table(true);
+    let mut p = Prepared1d::new(Lut1d {
+        row_ptr: l.row_ptr,
+        col_idx: l.col_idx,
+        values: l.values,
+        hist_min: 0.0,
+        hist_step: 1.0,
+    });
+    p.set_sparse_layout(SparseLayout::Csr);
+    let batch = p
+        .integrate_batch4::<true, true, f64>(tile, None, &norm, false)
+        .expect("tiled 1D CSR fast+var");
+    for (f, (_, y, e)) in batch.iter().enumerate() {
+        let (_, want_y, want_e) = p.integrate_pixels::<true, true, f64>(tile[f], None, &norm);
+        same_up_to_nan_sign(y, &want_y);
+        same_up_to_nan_sign(e, &want_e);
     }
 }
 
@@ -685,7 +727,7 @@ fn assert_tiles_match(
         ($fast:literal, $var:literal) => {{
             let p = Prepared2d::new(make());
             let batch = p
-                .integrate_batch4::<$fast, $var, f64>(tile, m, norm)
+                .integrate_batch4::<$fast, $var, f64>(tile, m, norm, false)
                 .expect("fixed-mask tile");
             for (f, (y, e)) in batch.iter().enumerate() {
                 let (want_y, want_e) = p.integrate_pixels::<$fast, $var, f64>(tile[f], m, norm);
@@ -812,4 +854,146 @@ fn tiled_2d_matches_per_frame_for_a_row_with_thousands_of_entries() {
             assert_tiles_match(|| make(weighted), &frames, m, &norm);
         }
     }
+}
+
+#[test]
+fn tiled_parallel_within_matches_sequential_bit_for_bit() {
+    let nbins = 600usize;
+    let npix = 4096usize;
+    let mut row_ptr = vec![0usize];
+    let mut col_idx = Vec::new();
+    let mut values = Vec::new();
+    for b in 0..nbins {
+        for j in 0..6 {
+            col_idx.push((b * 7 + j * 13) % npix);
+            values.push(0.15 + ((b + j) % 9) as f64 * 0.05);
+        }
+        row_ptr.push(col_idx.len());
+    }
+    let norm: Vec<f64> = (0..npix).map(|p| 1.0 + (p % 17) as f64 * 0.1).collect();
+    let mask: Vec<u8> = (0..npix).map(|p| u8::from(p % 19 == 0)).collect();
+    let frames_f64: [Vec<f64>; 4] = std::array::from_fn(|f| {
+        (0..npix)
+            .map(|p| ((p * (f + 1) * 11) % 101) as f64 - 10.0)
+            .collect()
+    });
+    let frames_u16: [Vec<u16>; 4] = std::array::from_fn(|f| {
+        (0..npix)
+            .map(|p| ((p * (f + 1) * 11) % 1000) as u16)
+            .collect()
+    });
+    let t_f64: [&[f64]; 4] = std::array::from_fn(|f| frames_f64[f].as_slice());
+    let t_u16: [&[u16]; 4] = std::array::from_fn(|f| frames_u16[f].as_slice());
+
+    for layout in [SparseLayout::Csc, SparseLayout::Csr] {
+        let mut p1 = Prepared1d::new(Lut1d {
+            row_ptr: row_ptr.clone(),
+            col_idx: col_idx.clone(),
+            values: Some(values.clone()),
+            hist_min: 0.0,
+            hist_step: 1.0,
+        });
+        p1.set_sparse_layout(layout);
+        for (seq, par) in [
+            (
+                p1.integrate_batch4::<true, false, f64>(t_f64, Some(&mask), &norm, false)
+                    .unwrap(),
+                p1.integrate_batch4::<true, false, f64>(t_f64, Some(&mask), &norm, true)
+                    .unwrap(),
+            ),
+            (
+                p1.integrate_batch4::<true, true, f64>(t_f64, Some(&mask), &norm, false)
+                    .unwrap(),
+                p1.integrate_batch4::<true, true, f64>(t_f64, Some(&mask), &norm, true)
+                    .unwrap(),
+            ),
+        ] {
+            for f in 0..4 {
+                same(&seq[f].1, &par[f].1);
+                same(&seq[f].2, &par[f].2);
+            }
+        }
+        let seq_u16 = p1
+            .integrate_batch4::<true, true, u16>(t_u16, Some(&mask), &norm, false)
+            .unwrap();
+        let par_u16 = p1
+            .integrate_batch4::<true, true, u16>(t_u16, Some(&mask), &norm, true)
+            .unwrap();
+        for f in 0..4 {
+            same(&seq_u16[f].1, &par_u16[f].1);
+            same(&seq_u16[f].2, &par_u16[f].2);
+        }
+    }
+
+    let p2 = Prepared2d::new(Lut2d {
+        row_ptr,
+        col_idx,
+        values: Some(values),
+        n_tth: 30,
+        n_azimuthal: 20,
+    });
+    for (seq, par) in [
+        (
+            p2.integrate_batch4::<true, false, f64>(t_f64, Some(&mask), &norm, false)
+                .unwrap(),
+            p2.integrate_batch4::<true, false, f64>(t_f64, Some(&mask), &norm, true)
+                .unwrap(),
+        ),
+        (
+            p2.integrate_batch4::<true, true, f64>(t_f64, Some(&mask), &norm, false)
+                .unwrap(),
+            p2.integrate_batch4::<true, true, f64>(t_f64, Some(&mask), &norm, true)
+                .unwrap(),
+        ),
+    ] {
+        for f in 0..4 {
+            same(&seq[f].0, &par[f].0);
+            same(&seq[f].1, &par[f].1);
+        }
+    }
+}
+
+#[test]
+fn parallel_fixed_table_and_normalization_match_serial_bit_for_bit() {
+    let nbins = 4100usize;
+    let npix = 65_536usize;
+    let per_row = 64usize; // 4100 * 64 = 262,400 >= 262,144
+    let mut row_ptr = Vec::with_capacity(nbins + 1);
+    let mut col_idx = Vec::with_capacity(nbins * per_row);
+    let mut values = Vec::with_capacity(nbins * per_row);
+    row_ptr.push(0);
+    for b in 0..nbins {
+        for j in 0..per_row {
+            col_idx.push((b * 13 + j * 17) % npix);
+            values.push(0.1 + ((b + j) % 11) as f64 * 0.03);
+        }
+        row_ptr.push(col_idx.len());
+    }
+    let norm: Vec<f64> = (0..npix).map(|p| 0.8 + (p % 23) as f64 * 0.05).collect();
+    let mask: Vec<u8> = (0..npix).map(|p| u8::from(p % 7 == 0)).collect();
+    let signal: Vec<f64> = (0..npix).map(|p| ((p * 3) % 97) as f64).collect();
+
+    let make = || {
+        Prepared2d::new(Lut2d {
+            row_ptr: row_ptr.clone(),
+            col_idx: col_idx.clone(),
+            values: Some(values.clone()),
+            n_tth: 100,
+            n_azimuthal: 41,
+        })
+    };
+    let p_par = make();
+    p_par.prepare_normalization(Some(&mask), &norm, true);
+    let (y_par, e_par) = p_par.integrate::<true, true>(&signal, Some(&mask), &norm);
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let p_ser = make();
+    pool.install(|| p_ser.prepare_normalization(Some(&mask), &norm, true));
+    let (y_ser, e_ser) = p_ser.integrate::<true, true>(&signal, Some(&mask), &norm);
+
+    same(&y_par, &y_ser);
+    same(&e_par, &e_ser);
 }

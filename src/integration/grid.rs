@@ -812,6 +812,7 @@ impl Integrator {
         n_azimuthal: usize,
         azimuthal_range: Option<(f64, f64)>,
         errors: bool,
+        parallel: bool,
     ) -> Option<[(Vec<f64>, Option<Vec<f64>>); 4]> {
         let len = dim1.checked_mul(dim2)?;
         if n_radial == 0
@@ -839,16 +840,19 @@ impl Integrator {
         let lut = view.ensure_lut2d(key);
         let results = match (self.fast_math, errors) {
             (true, false) => {
-                lut.integrate_batch4::<true, false, P>(signals, mask_data, &normalization)
+                lut.integrate_batch4::<true, false, P>(signals, mask_data, &normalization, parallel)
             }
             (true, true) => {
-                lut.integrate_batch4::<true, true, P>(signals, mask_data, &normalization)
+                lut.integrate_batch4::<true, true, P>(signals, mask_data, &normalization, parallel)
             }
-            (false, false) => {
-                lut.integrate_batch4::<false, false, P>(signals, mask_data, &normalization)
-            }
+            (false, false) => lut.integrate_batch4::<false, false, P>(
+                signals,
+                mask_data,
+                &normalization,
+                parallel,
+            ),
             (false, true) => {
-                lut.integrate_batch4::<false, true, P>(signals, mask_data, &normalization)
+                lut.integrate_batch4::<false, true, P>(signals, mask_data, &normalization, parallel)
             }
         }?;
         Some(results.map(|(y, e)| (y, errors.then_some(e))))
@@ -867,6 +871,7 @@ impl Integrator {
         azimuthal_range: Option<(f64, f64)>,
         out_y: [&mut [f64]; 4],
         out_e: Option<[&mut [f64]; 4]>,
+        parallel: bool,
     ) -> bool {
         let Some(len) = dim1.checked_mul(dim2) else {
             return false;
@@ -903,6 +908,7 @@ impl Integrator {
                 &normalization,
                 out_y,
                 None,
+                parallel,
             ),
             (true, true) => lut.integrate_batch4_into::<true, true, P>(
                 signals,
@@ -910,6 +916,7 @@ impl Integrator {
                 &normalization,
                 out_y,
                 out_e,
+                parallel,
             ),
             (false, false) => lut.integrate_batch4_into::<false, false, P>(
                 signals,
@@ -917,6 +924,7 @@ impl Integrator {
                 &normalization,
                 out_y,
                 None,
+                parallel,
             ),
             (false, true) => lut.integrate_batch4_into::<false, true, P>(
                 signals,
@@ -924,6 +932,7 @@ impl Integrator {
                 &normalization,
                 out_y,
                 out_e,
+                parallel,
             ),
         }
     }

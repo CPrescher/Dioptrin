@@ -105,7 +105,7 @@ fn cpu_batch1d<P: Pixel + Sync>(
     if frames.len() >= 4 && frames.len().is_multiple_of(4) {
         let groups: Vec<[&[P]; 4]> = frames.as_chunks::<4>().0.to_vec();
         groups.into_par_iter().for_each(|g| {
-            let _ = ai.try_integrate1d_batch4(g, shape.0, shape.1, bins, errors);
+            let _ = ai.try_integrate1d_batch4(g, shape.0, shape.1, bins, errors, false);
         });
     } else {
         frames.par_iter().for_each(|fr| {
@@ -127,7 +127,8 @@ fn cpu_batch2d<P: Pixel + Sync>(
     if frames.len() >= 4 && frames.len().is_multiple_of(4) {
         let groups: Vec<[&[P]; 4]> = frames.as_chunks::<4>().0.to_vec();
         groups.into_par_iter().for_each(|g| {
-            let _ = ai.try_integrate2d_batch4(g, shape.0, shape.1, n_rad, n_azim, None, errors);
+            let _ =
+                ai.try_integrate2d_batch4(g, shape.0, shape.1, n_rad, n_azim, None, errors, false);
         });
     } else {
         frames.par_iter().for_each(|fr| {

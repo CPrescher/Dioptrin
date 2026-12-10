@@ -1490,6 +1490,7 @@ fn tiled_batch2d<P: crate::frame::Pixel>(
             az_range,
             [y0, y1, y2, y3],
             Some([e0, e1, e2, e3]),
+            false,
         ));
         for f in 0..4 {
             out.push((
@@ -1656,8 +1657,9 @@ fn integrate2d_batch4_matches_single_frame_bit_for_bit() {
                         .with_mask(make_mask())
                         .with_polarization_factor(0.8);
                     let eligible = ai.can_integrate2d_batch4(dim1, dim2, 16, 12, az_range, errors);
-                    let batch =
-                        ai.try_integrate2d_batch4(slices, dim1, dim2, 16, 12, az_range, errors);
+                    let batch = ai.try_integrate2d_batch4(
+                        slices, dim1, dim2, 16, 12, az_range, errors, false,
+                    );
                     assert!(eligible);
                     assert_eq!(batch.is_some(), eligible);
                     let Some(batch) = batch else {
