@@ -601,3 +601,438 @@ fn metal_2d_thread_layout_matches_cpu_and_batch_is_bit_identical() {
         }
     }
 }
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_f64_zero_copy_matches_cpu_cast_bit_for_bit_including_edge_values() {
+    fn assert_same_bits_or_nan(actual: &[f64], expected: &[f64], label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            if a.is_nan() && e.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{label}: bin {i} mismatch: actual={a} ({:#018x}), expected={e} ({:#018x})",
+                a.to_bits(),
+                e.to_bits()
+            );
+        }
+    }
+
+    let shape = (64, 64);
+    let pixels = shape.0 * shape.1;
+    let bins = 64;
+    let (n_rad, n_azim) = (32, 18);
+
+    // Every finite IEEE-754 f64 -> f32 corner case in one pattern:
+    // - normal positive/negative values & -0.0
+    // - exact midpoint tie-to-even (even LSB stays, odd LSB rounds up)
+    // - f32 subnormals (2^-149, 2^-127), subnormal midpoint down/up, subnormal -> normal carry
+    // - underflow to +0.0 / -0.0
+    let finite_edge_values: [f64; 16] = [
+        0.0,
+        -0.0,
+        1.5,
+        -123.75,
+        f32::from_bits(0x3f80_0000) as f64 + 2.0_f64.powi(-24), // tie -> even (stays 1.0)
+        f32::from_bits(0x3f80_0001) as f64 + 2.0_f64.powi(-24), // tie -> odd (rounds up)
+        2.0_f64.powi(-149),                                     // smallest f32 subnormal
+        2.0_f64.powi(-127),                                     // large f32 subnormal
+        2.0_f64.powi(-150),                                     // tie -> 0 (even)
+        f64::from_bits(0x3690_0000_0000_0001),                  // just > 2^-150 -> 2^-149
+        f32::from_bits(0x007f_ffff) as f64 + 2.0_f64.powi(-150), // subnormal -> normal carry (2^-126)
+        1.0e-46,                                                 // underflow to +0.0
+        -1.0e-46,                                                // underflow to -0.0
+        f32::MAX as f64,
+        -f32::MAX as f64,
+        (f32::from_bits(0x7f7f_fffe) as f64) + 2.0_f64.powi(104), // tie to odd max finite
+    ];
+    let overflow_pos = f32::MAX as f64 * 2.0; // > 2^128 -> +Inf
+    let overflow_pos_tie = 3.402_823_567_797_336_6e38_f64; // rounds max finite -> +Inf
+    let overflow_neg = -overflow_pos_tie;
+
+    let mut cases: Vec<(&str, Vec<f64>)> = Vec::new();
+    cases.push((
+        "finite_edges",
+        (0..pixels)
+            .map(|i| finite_edge_values[i % finite_edge_values.len()])
+            .collect(),
+    ));
+    for (tag, val) in [
+        ("overflow_pos", overflow_pos),
+        ("overflow_pos_tie", overflow_pos_tie),
+        ("overflow_neg", overflow_neg),
+        ("neg_zero", -0.0),
+        ("pos_inf", f64::INFINITY),
+        ("neg_inf", f64::NEG_INFINITY),
+        ("nan", f64::NAN),
+        ("quiet_neg_nan", -f64::NAN),
+    ] {
+        cases.push((tag, vec![val; pixels]));
+    }
+
+    let ai = test_integrator(IntegrationMethod::PixelSplit, shape);
+    for precision in [MetalPrecision::F32, MetalPrecision::F32Compensated] {
+        let plan1d = ai
+            .prepare_metal1d(
+                shape,
+                bins,
+                &Metal1dOptions::new().with_precision(precision),
+            )
+            .expect("prepare_metal1d");
+        let plan2d = ai
+            .prepare_metal2d(
+                shape,
+                n_rad,
+                n_azim,
+                None,
+                &Metal2dOptions::new().with_precision(precision),
+            )
+            .expect("prepare_metal2d");
+
+        for (tag, frame_f64) in &cases {
+            let frame_f32: Vec<f32> = frame_f64.iter().map(|&v| v as f32).collect();
+            let stack_f64 = frame_f64.repeat(2);
+            let stack_f32 = frame_f32.repeat(2);
+
+            // 1-frame exercises CPU staging fallback; 2-frame stacked exercises GPU `integrate_f64` (`f64_bits_to_f32`).
+            let r64_1d_single = plan1d.integrate_frame(frame_f64.as_slice(), true).unwrap();
+            let r32_1d_single = plan1d.integrate_frame(frame_f32.as_slice(), true).unwrap();
+            assert_same_bits_or_nan(
+                &r64_1d_single.intensity,
+                &r32_1d_single.intensity,
+                &format!("1d_1f/{precision:?}/{tag}/int"),
+            );
+            assert_same_bits_or_nan(
+                r64_1d_single.errors.as_ref().unwrap(),
+                r32_1d_single.errors.as_ref().unwrap(),
+                &format!("1d_1f/{precision:?}/{tag}/err"),
+            );
+
+            let r64_1d = plan1d.integrate_stack(&stack_f64, true).unwrap();
+            let r32_1d = plan1d.integrate_stack(&stack_f32, true).unwrap();
+            for f in 0..2 {
+                assert_same_bits_or_nan(
+                    &r64_1d[f].intensity,
+                    &r32_1d[f].intensity,
+                    &format!("1d_zc/{precision:?}/{tag}/f{f}/int"),
+                );
+                assert_same_bits_or_nan(
+                    r64_1d[f].errors.as_ref().unwrap(),
+                    r32_1d[f].errors.as_ref().unwrap(),
+                    &format!("1d_zc/{precision:?}/{tag}/f{f}/err"),
+                );
+            }
+
+            let r64_2d_single = plan2d.integrate_frame(frame_f64.as_slice(), true).unwrap();
+            let r32_2d_single = plan2d.integrate_frame(frame_f32.as_slice(), true).unwrap();
+            assert_same_bits_or_nan(
+                &r64_2d_single.intensity,
+                &r32_2d_single.intensity,
+                &format!("2d_1f/{precision:?}/{tag}/int"),
+            );
+            assert_same_bits_or_nan(
+                r64_2d_single.errors.as_ref().unwrap(),
+                r32_2d_single.errors.as_ref().unwrap(),
+                &format!("2d_1f/{precision:?}/{tag}/err"),
+            );
+
+            let r64_2d = plan2d.integrate_stack(&stack_f64, true).unwrap();
+            let r32_2d = plan2d.integrate_stack(&stack_f32, true).unwrap();
+            for f in 0..2 {
+                assert_same_bits_or_nan(
+                    &r64_2d[f].intensity,
+                    &r32_2d[f].intensity,
+                    &format!("2d_zc/{precision:?}/{tag}/f{f}/int"),
+                );
+                assert_same_bits_or_nan(
+                    r64_2d[f].errors.as_ref().unwrap(),
+                    r32_2d[f].errors.as_ref().unwrap(),
+                    &format!("2d_zc/{precision:?}/{tag}/f{f}/err"),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_list_of_arrays_zero_copy_matches_stacked_and_cpu_across_all_dtypes() {
+    let shape = (96, 80);
+    let pixels = shape.0 * shape.1;
+    let bins = 96;
+    let (n_rad, n_azim) = (32, 18);
+    let n_frames = 12;
+
+    let ai = test_integrator(IntegrationMethod::PixelSplit, shape);
+    let plan1d = ai
+        .prepare_metal1d(
+            shape,
+            bins,
+            &Metal1dOptions::new().with_precision(MetalPrecision::F32Compensated),
+        )
+        .expect("prepare_metal1d");
+    let plan2d = ai
+        .prepare_metal2d(
+            shape,
+            n_rad,
+            n_azim,
+            None,
+            &Metal2dOptions::new().with_precision(MetalPrecision::F32Compensated),
+        )
+        .expect("prepare_metal2d");
+
+    let base_f64: Vec<Vec<f64>> = (0..n_frames)
+        .map(|s| synthetic_frame_f64(shape.0, shape.1, s + 10))
+        .collect();
+    let cpu_1d: Vec<_> = base_f64
+        .iter()
+        .map(|fr| ai.integrate1d_with_errors(&make_frame(fr.clone(), shape), bins))
+        .collect();
+    let cpu_2d: Vec<_> = base_f64
+        .iter()
+        .map(|fr| ai.integrate2d_with_errors(&make_frame(fr.clone(), shape), n_rad, n_azim))
+        .collect();
+
+    struct ParityCtx<'a> {
+        plan1d: &'a Metal1dPlan,
+        plan2d: &'a Metal2dPlan,
+        cpu_1d: &'a [(Vec<f64>, Vec<f64>, Vec<f64>)],
+        cpu_2d: &'a [(Vec<f64>, Vec<f64>)],
+        pixels: usize,
+        tol_rel: f64,
+        tol_abs: f64,
+    }
+
+    fn verify_dtype<T: super::MetalPixel>(ctx: &ParityCtx<'_>, label: &str, frames: Vec<Vec<T>>) {
+        // Interleave spacers so separate heap buffers cannot sit contiguously.
+        let mut spacers = Vec::with_capacity(frames.len());
+        let mut separate = Vec::with_capacity(frames.len());
+        let mut stacked = Vec::with_capacity(frames.len() * ctx.pixels);
+        for f in frames {
+            stacked.extend_from_slice(&f);
+            separate.push(f);
+            spacers.push(vec![0u8; 4096]);
+        }
+        let refs: Vec<&[T]> = separate.iter().map(Vec::as_slice).collect();
+        let _ = &spacers;
+
+        for errors in [false, true] {
+            let list_1d = ctx.plan1d.integrate_frames(&refs, errors).unwrap();
+            let stack_1d = ctx.plan1d.integrate_stack(&stacked, errors).unwrap();
+            assert_eq!(list_1d.len(), stack_1d.len());
+            for f in 0..list_1d.len() {
+                assert_eq!(
+                    list_1d[f].intensity, stack_1d[f].intensity,
+                    "{label}/1d/err={errors}/f{f}/int"
+                );
+                assert_eq!(
+                    list_1d[f].errors, stack_1d[f].errors,
+                    "{label}/1d/err={errors}/f{f}/err"
+                );
+                assert_close(
+                    &list_1d[f].intensity,
+                    &ctx.cpu_1d[f].1,
+                    ctx.tol_rel,
+                    ctx.tol_abs,
+                    &format!("{label}/1d/cpu/f{f}/int"),
+                );
+                if errors {
+                    assert_close(
+                        list_1d[f].errors.as_ref().unwrap(),
+                        &ctx.cpu_1d[f].2,
+                        ctx.tol_rel,
+                        ctx.tol_abs,
+                        &format!("{label}/1d/cpu/f{f}/err"),
+                    );
+                }
+            }
+
+            let list_2d = ctx.plan2d.integrate_frames(&refs, errors).unwrap();
+            let stack_2d = ctx.plan2d.integrate_stack(&stacked, errors).unwrap();
+            assert_eq!(list_2d.len(), stack_2d.len());
+            for f in 0..list_2d.len() {
+                assert_eq!(
+                    list_2d[f].intensity, stack_2d[f].intensity,
+                    "{label}/2d/err={errors}/f{f}/int"
+                );
+                assert_eq!(
+                    list_2d[f].errors, stack_2d[f].errors,
+                    "{label}/2d/err={errors}/f{f}/err"
+                );
+                assert_close(
+                    &list_2d[f].intensity,
+                    &ctx.cpu_2d[f].0,
+                    ctx.tol_rel,
+                    ctx.tol_abs,
+                    &format!("{label}/2d/cpu/f{f}/int"),
+                );
+                if errors {
+                    assert_close(
+                        list_2d[f].errors.as_ref().unwrap(),
+                        &ctx.cpu_2d[f].1,
+                        ctx.tol_rel,
+                        ctx.tol_abs,
+                        &format!("{label}/2d/cpu/f{f}/err"),
+                    );
+                }
+            }
+        }
+    }
+
+    let float_ctx = ParityCtx {
+        plan1d: &plan1d,
+        plan2d: &plan2d,
+        cpu_1d: &cpu_1d,
+        cpu_2d: &cpu_2d,
+        pixels,
+        tol_rel: 2e-6,
+        tol_abs: 1e-5,
+    };
+    verify_dtype(&float_ctx, "f64", base_f64.clone());
+    verify_dtype(
+        &float_ctx,
+        "f32",
+        base_f64
+            .iter()
+            .map(|f| f.iter().map(|&v| v as f32).collect())
+            .collect(),
+    );
+
+    // Use integer-exact values for u16/u32/i32 CPU parity checks.
+    let int_f64: Vec<Vec<f64>> = (0..n_frames)
+        .map(|s| {
+            (0..pixels)
+                .map(|i| (((i.wrapping_mul(17) ^ s) % 500) + 1) as f64)
+                .collect()
+        })
+        .collect();
+    let cpu_1d_int: Vec<_> = int_f64
+        .iter()
+        .map(|fr| ai.integrate1d_with_errors(&make_frame(fr.clone(), shape), bins))
+        .collect();
+    let cpu_2d_int: Vec<_> = int_f64
+        .iter()
+        .map(|fr| ai.integrate2d_with_errors(&make_frame(fr.clone(), shape), n_rad, n_azim))
+        .collect();
+    let int_ctx = ParityCtx {
+        plan1d: &plan1d,
+        plan2d: &plan2d,
+        cpu_1d: &cpu_1d_int,
+        cpu_2d: &cpu_2d_int,
+        pixels,
+        tol_rel: 2e-6,
+        tol_abs: 1e-5,
+    };
+    verify_dtype(
+        &int_ctx,
+        "u16",
+        int_f64
+            .iter()
+            .map(|f| f.iter().map(|&v| v as u16).collect())
+            .collect(),
+    );
+    verify_dtype(
+        &int_ctx,
+        "u32",
+        int_f64
+            .iter()
+            .map(|f| f.iter().map(|&v| v as u32).collect())
+            .collect(),
+    );
+    verify_dtype(
+        &int_ctx,
+        "i32",
+        int_f64
+            .iter()
+            .map(|f| f.iter().map(|&v| v as i32).collect())
+            .collect(),
+    );
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_readonly_static_f64_and_mixed_list_fallback_cleanly() {
+    static READONLY_F64: [f64; 64 * 64] = [37.5_f64; 64 * 64];
+    let shape = (64, 64);
+    let bins = 64;
+    let (n_rad, n_azim) = (32, 18);
+
+    let ai = test_integrator(IntegrationMethod::PixelSplit, shape);
+    let plan1d = ai
+        .prepare_metal1d(shape, bins, &Metal1dOptions::new())
+        .expect("prepare_metal1d");
+    let plan2d = ai
+        .prepare_metal2d(shape, n_rad, n_azim, None, &Metal2dOptions::new())
+        .expect("prepare_metal2d");
+
+    // 1-frame static .rodata f64 must fall back cleanly to staging.
+    let single_1d = plan1d.integrate_frame(&READONLY_F64[..], true).unwrap();
+    let (_, cpu_i, cpu_e) =
+        ai.integrate1d_with_errors(&make_frame(READONLY_F64.to_vec(), shape), bins);
+    assert_close(
+        &single_1d.intensity,
+        &cpu_i,
+        2e-4,
+        1e-3,
+        "rodata_f64/1d/int",
+    );
+    assert_close(
+        single_1d.errors.as_ref().unwrap(),
+        &cpu_e,
+        2e-4,
+        1e-3,
+        "rodata_f64/1d/err",
+    );
+
+    // Mixed list: writable heap Vec<f64> + read-only static f64 must fall back cleanly
+    // when any slice fails `is_rw_mapped`.
+    let heap_frames: Vec<Vec<f64>> = (0..4)
+        .map(|s| synthetic_frame_f64(shape.0, shape.1, s + 20))
+        .collect();
+    let list: [&[f64]; 5] = [
+        &heap_frames[0],
+        &READONLY_F64[..],
+        &heap_frames[1],
+        &heap_frames[2],
+        &heap_frames[3],
+    ];
+    let mixed_1d = plan1d.integrate_frames(&list, true).unwrap();
+    let mixed_2d = plan2d.integrate_frames(&list, true).unwrap();
+    for (idx, frame_data) in list.iter().enumerate() {
+        let f = make_frame(frame_data.to_vec(), shape);
+        let (_, want_1d_i, want_1d_e) = ai.integrate1d_with_errors(&f, bins);
+        assert_close(
+            &mixed_1d[idx].intensity,
+            &want_1d_i,
+            2e-4,
+            1e-3,
+            &format!("mixed/1d/f{idx}/int"),
+        );
+        assert_close(
+            mixed_1d[idx].errors.as_ref().unwrap(),
+            &want_1d_e,
+            2e-4,
+            1e-3,
+            &format!("mixed/1d/f{idx}/err"),
+        );
+
+        let (want_2d_i, want_2d_e) = ai.integrate2d_with_errors(&f, n_rad, n_azim);
+        assert_close(
+            &mixed_2d[idx].intensity,
+            &want_2d_i,
+            2e-4,
+            1e-3,
+            &format!("mixed/2d/f{idx}/int"),
+        );
+        assert_close(
+            mixed_2d[idx].errors.as_ref().unwrap(),
+            &want_2d_e,
+            2e-4,
+            1e-3,
+            &format!("mixed/2d/f{idx}/err"),
+        );
+    }
+}

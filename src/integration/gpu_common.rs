@@ -52,26 +52,65 @@ impl Frames<'_, '_> {
         offset_frames: usize,
         count_frames: usize,
         pixels: usize,
+        stacked: bool,
     ) -> Option<(*const u8, usize)> {
-        fn slice_bytes<T>(
-            slice: &[T],
+        fn contiguous_ptr_len<T>(
+            slices: &[&[T]],
             offset_frames: usize,
             count_frames: usize,
             pixels: usize,
-        ) -> (*const u8, usize) {
-            let start = offset_frames * pixels;
-            let len = count_frames * pixels;
-            (
-                slice[start..start + len].as_ptr().cast::<u8>(),
-                len * size_of::<T>(),
-            )
+            stacked: bool,
+        ) -> Option<(*const u8, usize)> {
+            let elem_bytes = size_of::<T>();
+            if stacked {
+                let start = offset_frames * pixels;
+                let len = count_frames * pixels;
+                return Some((
+                    slices[0][start..start + len].as_ptr().cast::<u8>(),
+                    len * elem_bytes,
+                ));
+            }
+            let base = slices[offset_frames].as_ptr();
+            for i in 1..count_frames {
+                if slices[offset_frames + i].as_ptr() != base.wrapping_add(i * pixels) {
+                    return None;
+                }
+            }
+            Some((base.cast::<u8>(), count_frames * pixels * elem_bytes))
         }
         match self {
-            Self::U16(s) => Some(slice_bytes(s[0], offset_frames, count_frames, pixels)),
-            Self::U32(s) => Some(slice_bytes(s[0], offset_frames, count_frames, pixels)),
-            Self::I32(s) => Some(slice_bytes(s[0], offset_frames, count_frames, pixels)),
-            Self::F32(s) => Some(slice_bytes(s[0], offset_frames, count_frames, pixels)),
-            Self::F64(_) => None,
+            Self::U16(s) => contiguous_ptr_len(s, offset_frames, count_frames, pixels, stacked),
+            Self::U32(s) => contiguous_ptr_len(s, offset_frames, count_frames, pixels, stacked),
+            Self::I32(s) => contiguous_ptr_len(s, offset_frames, count_frames, pixels, stacked),
+            Self::F32(s) => contiguous_ptr_len(s, offset_frames, count_frames, pixels, stacked),
+            Self::F64(s) => contiguous_ptr_len(s, offset_frames, count_frames, pixels, stacked),
+        }
+    }
+
+    pub(crate) fn frame_byte_spans(
+        self,
+        offset_frames: usize,
+        count_frames: usize,
+        pixels: usize,
+    ) -> Vec<(*const u8, usize)> {
+        fn spans<T>(
+            slices: &[&[T]],
+            offset_frames: usize,
+            count_frames: usize,
+            pixels: usize,
+        ) -> Vec<(*const u8, usize)> {
+            let frame_bytes = pixels * size_of::<T>();
+            slices[offset_frames..offset_frames + count_frames]
+                .iter()
+                .map(|s| (s.as_ptr().cast::<u8>(), frame_bytes))
+                .collect()
+        }
+        match self {
+            Self::U16(s) => spans(s, offset_frames, count_frames, pixels),
+            Self::U32(s) => spans(s, offset_frames, count_frames, pixels),
+            Self::I32(s) => spans(s, offset_frames, count_frames, pixels),
+            Self::F32(s) => spans(s, offset_frames, count_frames, pixels),
+            Self::F64(s) => spans(s, offset_frames, count_frames, pixels),
         }
     }
 }

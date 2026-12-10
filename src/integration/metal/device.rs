@@ -15,10 +15,10 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLArgumentBuffersTier, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
-    MTLMathMode, MTLResourceOptions, MTLSize,
+    MTLMathMode, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 use rayon::prelude::*;
 
@@ -142,6 +142,7 @@ impl<T: ?Sized> std::ops::Deref for MetalHandle<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PixelKind {
     F32,
+    F64,
     U16,
     U32,
     I32,
@@ -151,6 +152,7 @@ impl PixelKind {
     fn kernel_name(self) -> &'static str {
         match self {
             Self::F32 => "integrate_f32",
+            Self::F64 => "integrate_f64",
             Self::U16 => "integrate_u16",
             Self::U32 => "integrate_u32",
             Self::I32 => "integrate_i32",
@@ -160,6 +162,7 @@ impl PixelKind {
     fn elem_bytes(self) -> usize {
         match self {
             Self::F32 => size_of::<f32>(),
+            Self::F64 => size_of::<f64>(),
             Self::U16 => size_of::<u16>(),
             Self::U32 => size_of::<u32>(),
             Self::I32 => size_of::<i32>(),
@@ -204,6 +207,7 @@ struct PipelineKey {
     frames_per_tg: u32,
     weighted: bool,
     with_variance: bool,
+    ptr_table: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,6 +235,7 @@ pub(super) struct Device {
     /// binding works even when the caller's logical byte length is not a
     /// multiple of `PAGE_SIZE` (the underlying Metal buffer is page-padded).
     shared_allocs: Mutex<HashMap<usize, Arc<MetalHandle<dyn MTLBuffer>>>>,
+    supports_ptr_table: bool,
     pub(super) info: MetalInfo,
     #[allow(dead_code)]
     pub(super) compile_ms: f64,
@@ -255,6 +260,7 @@ impl Device {
         let acc_mode = key.acc_mode;
         let bins_per_tg = key.bins_per_tg;
         let frames_per_tg = key.frames_per_tg;
+        let ptr_table = key.ptr_table;
         // SAFETY: pointers are valid for the duration of the calls and match the declared MTLDataType.
         unsafe {
             constants.setConstantValue_type_atIndex(
@@ -281,6 +287,11 @@ impl Device {
                 NonNull::from(&frames_per_tg).cast::<c_void>(),
                 MTLDataType::UInt,
                 4,
+            );
+            constants.setConstantValue_type_atIndex(
+                NonNull::from(&ptr_table).cast::<c_void>(),
+                MTLDataType::Bool,
+                5,
             );
         }
 
@@ -581,6 +592,13 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
         .map_err(|e| format!("failed to compile Metal kernels: {e}"))?;
     let compile_ms = start.elapsed().as_secs_f64() * 1_000.0;
 
+    let supports_gpu_address = mtl_device
+        .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
+        .is_some_and(|probe| probe.respondsToSelector(sel!(gpuAddress)));
+    let supports_ptr_table = info.has_unified_memory == Some(true)
+        && mtl_device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
+        && supports_gpu_address;
+
     info.available = true;
     info.reason = None;
     Ok(Device {
@@ -590,6 +608,7 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
         pipelines: Mutex::new(HashMap::new()),
         bslz4_pipelines: Mutex::new(HashMap::new()),
         shared_allocs: Mutex::new(HashMap::new()),
+        supports_ptr_table,
         info: info.clone(),
         compile_ms,
     })
@@ -884,6 +903,33 @@ impl Scratch {
 /// Raw per-frame `(intensity, optional_errors)` output before wrapping into 1D/2D results.
 type RawFrameResults = Vec<(Vec<f64>, Option<Vec<f64>>)>;
 
+enum InputBinding<'a> {
+    Contiguous {
+        buf: &'a ProtocolObject<dyn MTLBuffer>,
+        offset: usize,
+    },
+    PtrTable {
+        addrs: &'a [u64],
+        resources: &'a [Arc<MetalHandle<dyn MTLBuffer>>],
+    },
+}
+
+fn register_read_resources(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    resources: &[Arc<MetalHandle<dyn MTLBuffer>>],
+) {
+    let mut seen: Vec<usize> = Vec::new();
+    for buf in resources {
+        let mtl_buf: &ProtocolObject<dyn MTLBuffer> = buf;
+        let ptr = std::ptr::from_ref(mtl_buf) as usize;
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            let res: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(mtl_buf);
+            encoder.useResource_usage(res, MTLResourceUsage::Read);
+        }
+    }
+}
+
 /// Shared execution engine for both `Metal1dPlan` and `Metal2dPlan`.
 pub(super) struct Engine {
     device: Arc<Device>,
@@ -958,6 +1004,7 @@ impl Engine {
             frames_per_tg: 8,
             weighted,
             with_variance: false,
+            ptr_table: false,
         })?;
 
         Ok(Self {
@@ -1006,8 +1053,7 @@ impl Engine {
         &self,
         cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
         pixel: PixelKind,
-        input_buf: &ProtocolObject<dyn MTLBuffer>,
-        input_offset: usize,
+        input: InputBinding<'_>,
         output_buf: &ProtocolObject<dyn MTLBuffer>,
         num_frames: u32,
         errors: bool,
@@ -1016,6 +1062,7 @@ impl Engine {
         let layout = layout_override.unwrap_or(self.layout);
         let acc_mode = self.precision.acc_mode();
         let frames_per_tg = if acc_mode == 0 || !errors { 8u32 } else { 4u32 };
+        let ptr_table = matches!(input, InputBinding::PtrTable { .. });
         let pipeline = self.device.pipeline(PipelineKey {
             pixel,
             acc_mode,
@@ -1023,6 +1070,7 @@ impl Engine {
             frames_per_tg,
             weighted: self.weighted,
             with_variance: errors,
+            ptr_table,
         })?;
 
         let encoder = cmd_buf
@@ -1035,12 +1083,33 @@ impl Engine {
             bins: self.bins as u32,
             num_frames,
         };
+        let dummy_addr = 0u64;
         // SAFETY: buffers are alive until command buffer finishes; indices match kernels.metal.
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(&*self.rows), 0, 0);
             encoder.setBuffer_offset_atIndex(Some(&*self.columns), 0, 1);
             encoder.setBuffer_offset_atIndex(Some(&*self.weights), 0, 2);
-            encoder.setBuffer_offset_atIndex(Some(input_buf), input_offset, 3);
+            match input {
+                InputBinding::Contiguous { buf, offset } => {
+                    encoder.setBuffer_offset_atIndex(Some(buf), offset, 3);
+                    encoder.setBytes_length_atIndex(
+                        NonNull::from(&dummy_addr).cast::<c_void>(),
+                        size_of::<u64>(),
+                        6,
+                    );
+                }
+                InputBinding::PtrTable { addrs, resources } => {
+                    debug_assert_eq!(addrs.len(), num_frames as usize);
+                    debug_assert!(std::mem::size_of_val(addrs) <= 4096);
+                    encoder.setBuffer_offset_atIndex(Some(&*self.rows), 0, 3);
+                    encoder.setBytes_length_atIndex(
+                        NonNull::new(addrs.as_ptr() as *mut c_void).unwrap(),
+                        std::mem::size_of_val(addrs),
+                        6,
+                    );
+                    register_read_resources(&encoder, resources);
+                }
+            }
             encoder.setBuffer_offset_atIndex(Some(output_buf), 0, 4);
             encoder.setBytes_length_atIndex(
                 NonNull::from(&params).cast::<c_void>(),
@@ -1205,14 +1274,26 @@ impl Engine {
         if total == 0 {
             return Ok(());
         }
-        let pixel_kind = match frames {
-            Frames::F64(_) | Frames::F32(_) => PixelKind::F32,
+        let is_f64 = matches!(frames, Frames::F64(_));
+        let native_pixel_kind = match frames {
+            Frames::F64(_) => PixelKind::F64,
+            Frames::F32(_) => PixelKind::F32,
             Frames::U16(_) => PixelKind::U16,
             Frames::U32(_) => PixelKind::U32,
             Frames::I32(_) => PixelKind::I32,
         };
-        let elem_bytes = pixel_kind.elem_bytes();
+        let staging_pixel_kind = if is_f64 {
+            PixelKind::F32
+        } else {
+            native_pixel_kind
+        };
+        let elem_bytes = staging_pixel_kind.elem_bytes();
         let tile = self.tile_frames(total, elem_bytes);
+        let f64_frame_bytes = self.pixels.saturating_mul(size_of::<f64>());
+        let allow_f64_contig = total >= 2
+            && (f64_frame_bytes <= 16 * 1024 * 1024
+                || self.entries.saturating_mul(2) <= self.pixels.saturating_mul(5));
+        let allow_f64_ptr_table = total >= 2 && f64_frame_bytes <= 16 * 1024 * 1024;
         let out_stride_bytes = if errors { 4 } else { 2 } * size_of::<f32>();
 
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1225,7 +1306,7 @@ impl Engine {
             slot_idx: usize,
             start_frame: usize,
             count: usize,
-            _keep_alive: Option<Arc<MetalHandle<dyn MTLBuffer>>>,
+            _keep_alive: Vec<Arc<MetalHandle<dyn MTLBuffer>>>,
             waited: bool,
         }
 
@@ -1260,17 +1341,45 @@ impl Engine {
             let out_bytes = count * self.bins * out_stride_bytes;
             let in_bytes = count * self.pixels * elem_bytes;
 
-            let zero_copy = if stacked || total == 1 {
+            let zero_copy_contig = if !is_f64 || allow_f64_contig {
                 frames
-                    .contiguous_bytes(offset, count, self.pixels)
+                    .contiguous_bytes(offset, count, self.pixels, stacked)
                     .and_then(|(ptr, len)| self.device.try_zero_copy_buffer(ptr, len))
+            } else {
+                None
+            };
+
+            let allow_ptr_table = zero_copy_contig.is_none()
+                && !stacked
+                && count > 1
+                && self.device.supports_ptr_table
+                && if is_f64 {
+                    allow_f64_ptr_table
+                } else {
+                    self.pixels * elem_bytes <= 8 * 1024 * 1024 || total <= tile
+                };
+            let zero_copy_list = if allow_ptr_table {
+                let spans = frames.frame_byte_spans(offset, count, self.pixels);
+                let mut addrs = Vec::with_capacity(count);
+                let mut bufs = Vec::with_capacity(count);
+                let mut ok = true;
+                for (ptr, len) in spans {
+                    if let Some((buf, off)) = self.device.try_zero_copy_buffer(ptr, len) {
+                        addrs.push(buf.gpuAddress() + off as u64);
+                        bufs.push(buf);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok.then_some((addrs, bufs))
             } else {
                 None
             };
 
             let slot = &mut scratch.slots[slot_idx];
             slot.ensure_output(&self.device, out_bytes)?;
-            if zero_copy.is_none() {
+            if zero_copy_contig.is_none() && zero_copy_list.is_none() {
                 slot.ensure_input(&self.device, in_bytes)?;
                 let dst = slot.input_buf.as_ref().unwrap().contents().as_ptr();
                 stage_frames_into(frames, stacked, offset, count, self.pixels, dst);
@@ -1280,33 +1389,48 @@ impl Engine {
                 MetalError::Device("failed to create Metal command buffer".into())
             })?;
 
-            let kept_zc = match zero_copy {
-                Some((zc_buf, zc_off)) => {
-                    self.encode_integrate(
-                        &cmd_buf,
-                        pixel_kind,
-                        &zc_buf,
-                        zc_off,
-                        slot.output_buf.as_ref().unwrap(),
-                        count as u32,
-                        errors,
-                        layout_override,
-                    )?;
-                    Some(zc_buf)
-                }
-                None => {
-                    self.encode_integrate(
-                        &cmd_buf,
-                        pixel_kind,
-                        slot.input_buf.as_ref().unwrap(),
-                        0,
-                        slot.output_buf.as_ref().unwrap(),
-                        count as u32,
-                        errors,
-                        layout_override,
-                    )?;
-                    None
-                }
+            let keep_alive = if let Some((zc_buf, zc_off)) = zero_copy_contig {
+                self.encode_integrate(
+                    &cmd_buf,
+                    native_pixel_kind,
+                    InputBinding::Contiguous {
+                        buf: &zc_buf,
+                        offset: zc_off,
+                    },
+                    slot.output_buf.as_ref().unwrap(),
+                    count as u32,
+                    errors,
+                    layout_override,
+                )?;
+                vec![zc_buf]
+            } else if let Some((addrs, bufs)) = zero_copy_list {
+                self.encode_integrate(
+                    &cmd_buf,
+                    native_pixel_kind,
+                    InputBinding::PtrTable {
+                        addrs: &addrs,
+                        resources: &bufs,
+                    },
+                    slot.output_buf.as_ref().unwrap(),
+                    count as u32,
+                    errors,
+                    layout_override,
+                )?;
+                bufs
+            } else {
+                self.encode_integrate(
+                    &cmd_buf,
+                    staging_pixel_kind,
+                    InputBinding::Contiguous {
+                        buf: slot.input_buf.as_ref().unwrap(),
+                        offset: 0,
+                    },
+                    slot.output_buf.as_ref().unwrap(),
+                    count as u32,
+                    errors,
+                    layout_override,
+                )?;
+                Vec::new()
             };
             cmd_buf.commit();
 
@@ -1315,7 +1439,7 @@ impl Engine {
                 slot_idx,
                 start_frame: offset,
                 count,
-                _keep_alive: kept_zc,
+                _keep_alive: keep_alive,
                 waited: false,
             };
             if let Some(prev) = pending.replace(next_tile) {
@@ -1544,8 +1668,10 @@ impl Engine {
             self.encode_integrate(
                 &cmd_buf,
                 pixel_kind,
-                slot.bslz4_decoded_buf.as_ref().unwrap(),
-                0,
+                InputBinding::Contiguous {
+                    buf: slot.bslz4_decoded_buf.as_ref().unwrap(),
+                    offset: 0,
+                },
                 slot.output_buf.as_ref().unwrap(),
                 count as u32,
                 errors,

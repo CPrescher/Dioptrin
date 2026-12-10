@@ -53,6 +53,7 @@ objc2-metal = { version = "0.3", optional = true, default-features = false, feat
     "MTLFunctionConstantValues",
     "MTLDataType",
     "MTLAllocation",
+    "MTLGPUAddress",
     "block2",
 ] }
 

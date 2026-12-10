@@ -6,6 +6,71 @@ constant bool WEIGHTED [[function_constant(1)]];
 constant uint ACC_MODE [[function_constant(2)]];       // 0 = plain f32, 1 = compensated f32
 constant uint BINS_PER_TG [[function_constant(3)]];    // 1 = Block (128), 4 = Warp (32), 16 = SubWarp (8), 128 = Thread (1)
 constant uint FRAMES_PER_TG [[function_constant(4)]];  // 4 or 8 frames per threadgroup
+constant bool PTR_TABLE [[function_constant(5)]];     // false = contiguous frames, true = per-frame device pointers
+
+template<typename Pixel>
+struct FramePtr {
+    device const Pixel* ptr;
+};
+
+template<typename Pixel>
+inline device const Pixel* frame_ptr(
+    device const Pixel* frames,
+    constant FramePtr<Pixel>* frame_ptrs,
+    uint f,
+    uint pixels
+) {
+    return PTR_TABLE ? frame_ptrs[f].ptr : (frames + ulong(f) * ulong(pixels));
+}
+
+// Exact IEEE-754 round-to-nearest-even conversion from little-endian f64 bits (`uint2`)
+// to `float` (`f32`), matching Rust `val as f32` for normal, subnormal, tie-to-even,
+// overflow/underflow, -0.0, +/-Inf, and NaN values.
+inline float f64_bits_to_f32(uint2 bits) {
+    uint lo = bits.x;
+    uint hi = bits.y;
+    uint sign = hi & 0x80000000u;
+    uint exp64 = (hi >> 20u) & 0x7FFu;
+    uint frac_hi = hi & 0x000FFFFFu;
+    uint frac_lo = lo;
+
+    if (exp64 == 0x7FFu) {
+        if ((frac_hi | frac_lo) == 0u) {
+            return as_type<float>(sign | 0x7F800000u);
+        }
+        return as_type<float>(sign | 0x7FC00000u | (frac_hi << 3u) | (frac_lo >> 29u));
+    }
+    if (exp64 > 896u) {
+        if (exp64 >= 1151u) {
+            return as_type<float>(sign | 0x7F800000u);
+        }
+        uint exp32 = exp64 - 896u;
+        uint mant23 = (frac_hi << 3u) | (frac_lo >> 29u);
+        uint rem = frac_lo & 0x1FFFFFFFu;
+        bool round_up = (rem > 0x10000000u) || ((rem == 0x10000000u) && ((mant23 & 1u) != 0u));
+        return as_type<float>((sign | (exp32 << 23u) | mant23) + (round_up ? 1u : 0u));
+    }
+    if (exp64 < 873u) {
+        return as_type<float>(sign);
+    }
+    ulong sig = (ulong(0x00100000u | frac_hi) << 32u) | ulong(frac_lo);
+    uint shift = 926u - exp64;
+    uint mant = uint(sig >> shift);
+    ulong halfway = 1ul << (shift - 1u);
+    ulong rem = sig & ((1ul << shift) - 1ul);
+    bool round_up = (rem > halfway) || ((rem == halfway) && ((mant & 1u) != 0u));
+    return as_type<float>(sign | (mant + (round_up ? 1u : 0u)));
+}
+
+template<typename Pixel>
+inline float load_pixel(device const Pixel* img, uint col) {
+    return float(img[col]);
+}
+
+template<>
+inline float load_pixel<uint2>(device const uint2* img, uint col) {
+    return f64_bits_to_f32(img[col]);
+}
 
 struct Params {
     uint pixels;
@@ -130,6 +195,7 @@ inline void gather_typed(
     device const uint* columns,
     device const float* weights,
     device const Pixel* frames,
+    constant FramePtr<Pixel>* frame_ptrs,
     device float* output,
     constant Params& params,
     threadgroup float4* shared_buf,
@@ -151,28 +217,28 @@ inline void gather_typed(
     const ulong out_stride = WITH_VARIANCE ? 4ul : 2ul;
 
     if (FRAMES_PER_TG == 8u && f0 + 8u <= f_end) {
-        device const Pixel* img0 = frames + ulong(f0 + 0u) * ulong(params.pixels);
-        device const Pixel* img1 = frames + ulong(f0 + 1u) * ulong(params.pixels);
-        device const Pixel* img2 = frames + ulong(f0 + 2u) * ulong(params.pixels);
-        device const Pixel* img3 = frames + ulong(f0 + 3u) * ulong(params.pixels);
-        device const Pixel* img4 = frames + ulong(f0 + 4u) * ulong(params.pixels);
-        device const Pixel* img5 = frames + ulong(f0 + 5u) * ulong(params.pixels);
-        device const Pixel* img6 = frames + ulong(f0 + 6u) * ulong(params.pixels);
-        device const Pixel* img7 = frames + ulong(f0 + 7u) * ulong(params.pixels);
+        device const Pixel* img0 = frame_ptr(frames, frame_ptrs, f0 + 0u, params.pixels);
+        device const Pixel* img1 = frame_ptr(frames, frame_ptrs, f0 + 1u, params.pixels);
+        device const Pixel* img2 = frame_ptr(frames, frame_ptrs, f0 + 2u, params.pixels);
+        device const Pixel* img3 = frame_ptr(frames, frame_ptrs, f0 + 3u, params.pixels);
+        device const Pixel* img4 = frame_ptr(frames, frame_ptrs, f0 + 4u, params.pixels);
+        device const Pixel* img5 = frame_ptr(frames, frame_ptrs, f0 + 5u, params.pixels);
+        device const Pixel* img6 = frame_ptr(frames, frame_ptrs, f0 + 6u, params.pixels);
+        device const Pixel* img7 = frame_ptr(frames, frame_ptrs, f0 + 7u, params.pixels);
 
         Acc sig0{}, sig1{}, sig2{}, sig3{}, sig4{}, sig5{}, sig6{}, sig7{};
         Acc var0{}, var1{}, var2{}, var3{}, var4{}, var5{}, var6{}, var7{};
 
         for (uint k = start + thread_in_bin; k < end; k += threads_per_bin) {
             uint col = columns[k];
-            float s0 = float(img0[col]);
-            float s1 = float(img1[col]);
-            float s2 = float(img2[col]);
-            float s3 = float(img3[col]);
-            float s4 = float(img4[col]);
-            float s5 = float(img5[col]);
-            float s6 = float(img6[col]);
-            float s7 = float(img7[col]);
+            float s0 = load_pixel(img0, col);
+            float s1 = load_pixel(img1, col);
+            float s2 = load_pixel(img2, col);
+            float s3 = load_pixel(img3, col);
+            float s4 = load_pixel(img4, col);
+            float s5 = load_pixel(img5, col);
+            float s6 = load_pixel(img6, col);
+            float s7 = load_pixel(img7, col);
 
             if (WEIGHTED) {
                 float w = weights[k];
@@ -245,20 +311,20 @@ inline void gather_typed(
     }
 
     if (f0 + 4u <= f_end) {
-        device const Pixel* img0 = frames + ulong(f0 + 0u) * ulong(params.pixels);
-        device const Pixel* img1 = frames + ulong(f0 + 1u) * ulong(params.pixels);
-        device const Pixel* img2 = frames + ulong(f0 + 2u) * ulong(params.pixels);
-        device const Pixel* img3 = frames + ulong(f0 + 3u) * ulong(params.pixels);
+        device const Pixel* img0 = frame_ptr(frames, frame_ptrs, f0 + 0u, params.pixels);
+        device const Pixel* img1 = frame_ptr(frames, frame_ptrs, f0 + 1u, params.pixels);
+        device const Pixel* img2 = frame_ptr(frames, frame_ptrs, f0 + 2u, params.pixels);
+        device const Pixel* img3 = frame_ptr(frames, frame_ptrs, f0 + 3u, params.pixels);
 
         Acc sig0{}, sig1{}, sig2{}, sig3{};
         Acc var0{}, var1{}, var2{}, var3{};
 
         for (uint k = start + thread_in_bin; k < end; k += threads_per_bin) {
             uint col = columns[k];
-            float s0 = float(img0[col]);
-            float s1 = float(img1[col]);
-            float s2 = float(img2[col]);
-            float s3 = float(img3[col]);
+            float s0 = load_pixel(img0, col);
+            float s1 = load_pixel(img1, col);
+            float s2 = load_pixel(img2, col);
+            float s3 = load_pixel(img3, col);
 
             if (WEIGHTED) {
                 float w = weights[k];
@@ -303,11 +369,11 @@ inline void gather_typed(
     }
 
     for (uint f = f0; f < f_end; ++f) {
-        device const Pixel* image = frames + ulong(f) * ulong(params.pixels);
+        device const Pixel* image = frame_ptr(frames, frame_ptrs, f, params.pixels);
         Acc signal{}, variance{};
         for (uint k = start + thread_in_bin; k < end; k += threads_per_bin) {
             uint col = columns[k];
-            float s = float(image[col]);
+            float s = load_pixel(image, col);
             if (WEIGHTED) {
                 float w = weights[k];
                 signal.product(w, s);
@@ -333,6 +399,7 @@ inline void dispatch_gather(
     device const uint* columns,
     device const float* weights,
     device const Pixel* frames,
+    constant FramePtr<Pixel>* frame_ptrs,
     device float* output,
     constant Params& params,
     threadgroup float4* shared_buf,
@@ -341,10 +408,10 @@ inline void dispatch_gather(
 ) {
     if (ACC_MODE == 1u) {
         gather_typed<Pixel, CompAcc<CheckFinite>>(
-            rows, columns, weights, frames, output, params, shared_buf, tg_pos, tid);
+            rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
     } else {
         gather_typed<Pixel, PlainAcc>(
-            rows, columns, weights, frames, output, params, shared_buf, tg_pos, tid);
+            rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
     }
 }
 
@@ -355,11 +422,27 @@ kernel void integrate_f32(
     device const float* frames [[buffer(3)]],
     device float* output [[buffer(4)]],
     constant Params& params [[buffer(5)]],
+    constant FramePtr<float>* frame_ptrs [[buffer(6)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float4 shared_buf[4];
-    dispatch_gather<float, true>(rows, columns, weights, frames, output, params, shared_buf, tg_pos, tid);
+    dispatch_gather<float, true>(rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
+}
+
+kernel void integrate_f64(
+    device const uint* rows [[buffer(0)]],
+    device const uint* columns [[buffer(1)]],
+    device const float* weights [[buffer(2)]],
+    device const uint2* frames [[buffer(3)]],
+    device float* output [[buffer(4)]],
+    constant Params& params [[buffer(5)]],
+    constant FramePtr<uint2>* frame_ptrs [[buffer(6)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float4 shared_buf[4];
+    dispatch_gather<uint2, true>(rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
 }
 
 kernel void integrate_u16(
@@ -369,11 +452,12 @@ kernel void integrate_u16(
     device const ushort* frames [[buffer(3)]],
     device float* output [[buffer(4)]],
     constant Params& params [[buffer(5)]],
+    constant FramePtr<ushort>* frame_ptrs [[buffer(6)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float4 shared_buf[4];
-    dispatch_gather<ushort, false>(rows, columns, weights, frames, output, params, shared_buf, tg_pos, tid);
+    dispatch_gather<ushort, false>(rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
 }
 
 kernel void integrate_u32(
@@ -383,11 +467,12 @@ kernel void integrate_u32(
     device const uint* frames [[buffer(3)]],
     device float* output [[buffer(4)]],
     constant Params& params [[buffer(5)]],
+    constant FramePtr<uint>* frame_ptrs [[buffer(6)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float4 shared_buf[4];
-    dispatch_gather<uint, false>(rows, columns, weights, frames, output, params, shared_buf, tg_pos, tid);
+    dispatch_gather<uint, false>(rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
 }
 
 kernel void integrate_i32(
@@ -397,11 +482,12 @@ kernel void integrate_i32(
     device const int* frames [[buffer(3)]],
     device float* output [[buffer(4)]],
     constant Params& params [[buffer(5)]],
+    constant FramePtr<int>* frame_ptrs [[buffer(6)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float4 shared_buf[4];
-    dispatch_gather<int, false>(rows, columns, weights, frames, output, params, shared_buf, tg_pos, tid);
+    dispatch_gather<int, false>(rows, columns, weights, frames, frame_ptrs, output, params, shared_buf, tg_pos, tid);
 }
 
 // SIMD-group-per-block Bitshuffle + LZ4 decoder (32 threads per threadgroup).
