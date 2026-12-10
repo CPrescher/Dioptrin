@@ -4,7 +4,7 @@ using namespace metal;
 constant bool WITH_VARIANCE [[function_constant(0)]];
 constant bool WEIGHTED [[function_constant(1)]];
 constant uint ACC_MODE [[function_constant(2)]];       // 0 = plain f32, 1 = compensated f32
-constant uint BINS_PER_TG [[function_constant(3)]];    // 1 = Block (128), 4 = Warp (32), 16 = SubWarp (8)
+constant uint BINS_PER_TG [[function_constant(3)]];    // 1 = Block (128), 4 = Warp (32), 16 = SubWarp (8), 128 = Thread (1)
 constant uint FRAMES_PER_TG [[function_constant(4)]];  // 4 or 8 frames per threadgroup
 
 struct Params {

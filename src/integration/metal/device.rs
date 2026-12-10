@@ -37,7 +37,9 @@ const FRAMES_PER_LAUNCH: u32 = 256;
 const PARALLEL_STAGE_THRESHOLD: usize = 65_536;
 /// Target tile staging size per pipeline slot (192 MiB: holds 4 Eiger 9M f32 frames).
 const SLOT_BYTES: usize = 192 << 20;
-/// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for 2D).
+/// Maximum average entries per bin that prefer `Layout::Thread` (1 thread/bin, ideal for sparse fine 2D cakes).
+pub(super) const THREAD_MAX_ENTRIES_PER_BIN: usize = 10;
+/// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for coarse 2D).
 const SUBWARP_MAX_ENTRIES_PER_BIN: usize = 256;
 /// Maximum average entries per bin that still prefer `Layout::Warp` over `Layout::Block`.
 const WARP_MAX_ENTRIES_PER_BIN: usize = 5000;
@@ -170,6 +172,7 @@ pub(super) enum Layout {
     Block,
     Warp,
     SubWarp,
+    Thread,
 }
 
 impl Layout {
@@ -178,6 +181,7 @@ impl Layout {
             Self::Block => 1,
             Self::Warp => 4,
             Self::SubWarp => 16,
+            Self::Thread => 128,
         }
     }
 
@@ -187,6 +191,7 @@ impl Layout {
             Self::Block => "block",
             Self::Warp => "warp",
             Self::SubWarp => "subwarp",
+            Self::Thread => "thread",
         }
     }
 }
@@ -767,7 +772,9 @@ fn with_table_2d<R>(
 
 fn choose_layout(entries: u32, bins: u32, allow_subwarp: bool) -> Layout {
     let avg = (entries as usize) / (bins as usize).max(1);
-    if allow_subwarp && avg <= SUBWARP_MAX_ENTRIES_PER_BIN {
+    if allow_subwarp && avg <= THREAD_MAX_ENTRIES_PER_BIN {
+        Layout::Thread
+    } else if allow_subwarp && avg <= SUBWARP_MAX_ENTRIES_PER_BIN {
         Layout::SubWarp
     } else if avg <= WARP_MAX_ENTRIES_PER_BIN {
         Layout::Warp
@@ -1078,78 +1085,73 @@ impl Engine {
         let parallel = frame_count * bins >= 32_768;
 
         if let Some(err_slice) = out_errors {
-            if parallel {
-                out_intensity
-                    .par_chunks_exact_mut(bins)
-                    .zip(err_slice.par_chunks_exact_mut(bins))
-                    .enumerate()
-                    .for_each(|(f, (int_row, err_row))| {
-                        let base = f * bins * 4;
-                        for b in 0..bins {
-                            let d = den[b];
-                            if d == 0.0 {
-                                int_row[b] = 0.0;
-                                err_row[b] = 0.0;
-                            } else {
-                                let i = base + b * 4;
-                                let sig = raw[i] as f64 + raw[i + 1] as f64;
-                                let var = raw[i + 2] as f64 + raw[i + 3] as f64;
-                                int_row[b] = sig / d;
-                                err_row[b] = var.max(0.0).sqrt() / d.abs();
-                            }
-                        }
-                    });
-            } else {
-                for f in 0..frame_count {
-                    let base = f * bins * 4;
-                    let int_row = &mut out_intensity[f * bins..(f + 1) * bins];
-                    let err_row = &mut err_slice[f * bins..(f + 1) * bins];
-                    for b in 0..bins {
-                        let d = den[b];
-                        if d == 0.0 {
-                            int_row[b] = 0.0;
-                            err_row[b] = 0.0;
-                        } else {
-                            let i = base + b * 4;
-                            let sig = raw[i] as f64 + raw[i + 1] as f64;
-                            let var = raw[i + 2] as f64 + raw[i + 3] as f64;
-                            int_row[b] = sig / d;
-                            err_row[b] = var.max(0.0).sqrt() / d.abs();
-                        }
-                    }
-                }
-            }
-        } else if parallel {
-            out_intensity
-                .par_chunks_exact_mut(bins)
-                .enumerate()
-                .for_each(|(f, int_row)| {
-                    let base = f * bins * 2;
-                    for b in 0..bins {
-                        let d = den[b];
-                        if d == 0.0 {
-                            int_row[b] = 0.0;
-                        } else {
-                            let i = base + b * 2;
-                            let sig = raw[i] as f64 + raw[i + 1] as f64;
-                            int_row[b] = sig / d;
-                        }
-                    }
-                });
-        } else {
-            for f in 0..frame_count {
-                let base = f * bins * 2;
-                let int_row = &mut out_intensity[f * bins..(f + 1) * bins];
+            let frame_stride = bins * 4;
+            let fill_row = |(frame_raw, (int_row, err_row)): (&[f32], (&mut [f64], &mut [f64]))| {
                 for b in 0..bins {
-                    let d = den[b];
-                    if d == 0.0 {
-                        int_row[b] = 0.0;
-                    } else {
-                        let i = base + b * 2;
-                        let sig = raw[i] as f64 + raw[i + 1] as f64;
-                        int_row[b] = sig / d;
-                    }
+                    let (y, e) = convert_bin_err(frame_raw, b, den[b]);
+                    int_row[b] = y;
+                    err_row[b] = e;
                 }
+            };
+            if parallel {
+                raw.par_chunks_exact(frame_stride)
+                    .zip(
+                        out_intensity
+                            .par_chunks_exact_mut(bins)
+                            .zip(err_slice.par_chunks_exact_mut(bins)),
+                    )
+                    .for_each(fill_row);
+            } else {
+                raw.chunks_exact(frame_stride)
+                    .zip(
+                        out_intensity
+                            .chunks_exact_mut(bins)
+                            .zip(err_slice.chunks_exact_mut(bins)),
+                    )
+                    .for_each(fill_row);
+            }
+        } else {
+            let frame_stride = bins * 2;
+            let fill_row = |(frame_raw, int_row): (&[f32], &mut [f64])| {
+                for b in 0..bins {
+                    int_row[b] = convert_bin(frame_raw, b, den[b]);
+                }
+            };
+            if parallel {
+                raw.par_chunks_exact(frame_stride)
+                    .zip(out_intensity.par_chunks_exact_mut(bins))
+                    .for_each(fill_row);
+            } else {
+                raw.chunks_exact(frame_stride)
+                    .zip(out_intensity.chunks_exact_mut(bins))
+                    .for_each(fill_row);
+            }
+        }
+    }
+
+    fn drain_output_into_vecs(
+        &self,
+        output_buf: &ProtocolObject<dyn MTLBuffer>,
+        frame_count: usize,
+        errors: bool,
+        out: &mut RawFrameResults,
+    ) {
+        let stride = if errors { 4usize } else { 2usize };
+        let per_frame = self.bins * stride;
+        let total_floats = frame_count * per_frame;
+        // SAFETY: `output_buf` is StorageModeShared and GPU execution has completed.
+        let raw = unsafe {
+            std::slice::from_raw_parts(output_buf.contents().as_ptr().cast::<f32>(), total_floats)
+        };
+        let den = &self.denominator;
+        if frame_count * self.bins >= 32_768 {
+            out.par_extend(
+                raw.par_chunks_exact(per_frame)
+                    .map(|frame_raw| drain_frame_into_vecs(frame_raw, den, errors)),
+            );
+        } else {
+            for frame_raw in raw.chunks_exact(per_frame) {
+                out.push(drain_frame_into_vecs(frame_raw, den, errors));
             }
         }
     }
@@ -1172,13 +1174,37 @@ impl Engine {
         mut out_errors: Option<&mut [f64]>,
         layout_override: Option<Layout>,
     ) -> Result<(), MetalError> {
+        let errors = out_errors.is_some();
+        let bins = self.bins;
+        self.run_with_sink(
+            frames,
+            stacked,
+            errors,
+            layout_override,
+            |prev_off, prev_count, output_buf| {
+                let s_int = &mut out_intensity[prev_off * bins..(prev_off + prev_count) * bins];
+                let s_err = out_errors
+                    .as_deref_mut()
+                    .map(|e| &mut e[prev_off * bins..(prev_off + prev_count) * bins]);
+                self.drain_output(output_buf, prev_count, errors, s_int, s_err);
+            },
+        )
+    }
+
+    fn run_with_sink(
+        &self,
+        frames: Frames<'_, '_>,
+        stacked: bool,
+        errors: bool,
+        layout_override: Option<Layout>,
+        mut drain: impl FnMut(usize, usize, &ProtocolObject<dyn MTLBuffer>),
+    ) -> Result<(), MetalError> {
         let total = frames
             .count(self.pixels, stacked)
             .map_err(MetalError::InvalidInput)?;
         if total == 0 {
             return Ok(());
         }
-        let errors = out_errors.is_some();
         let pixel_kind = match frames {
             Frames::F64(_) | Frames::F32(_) => PixelKind::F32,
             Frames::U16(_) => PixelKind::U16,
@@ -1294,17 +1320,10 @@ impl Engine {
             };
             if let Some(prev) = pending.replace(next_tile) {
                 let (prev_slot, prev_off, prev_count) = prev.wait()?;
-                let s_int =
-                    &mut out_intensity[prev_off * self.bins..(prev_off + prev_count) * self.bins];
-                let s_err = out_errors
-                    .as_deref_mut()
-                    .map(|e| &mut e[prev_off * self.bins..(prev_off + prev_count) * self.bins]);
-                self.drain_output(
-                    scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
+                drain(
+                    prev_off,
                     prev_count,
-                    errors,
-                    s_int,
-                    s_err,
+                    scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
                 );
             }
 
@@ -1314,16 +1333,10 @@ impl Engine {
 
         if let Some(prev) = pending {
             let (prev_slot, prev_off, prev_count) = prev.wait()?;
-            let s_int =
-                &mut out_intensity[prev_off * self.bins..(prev_off + prev_count) * self.bins];
-            let s_err = out_errors
-                .map(|e| &mut e[prev_off * self.bins..(prev_off + prev_count) * self.bins]);
-            self.drain_output(
-                scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
+            drain(
+                prev_off,
                 prev_count,
-                errors,
-                s_int,
-                s_err,
+                scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
             );
         }
 
@@ -1342,10 +1355,11 @@ impl Engine {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let mut intensity = vec![0.0_f64; total * self.bins];
-        let mut errs = errors.then(|| vec![0.0_f64; total * self.bins]);
-        self.run_into(frames, stacked, &mut intensity, errs.as_deref_mut())?;
-        Ok(split_results(intensity, errs, total, self.bins))
+        let mut out = Vec::with_capacity(total);
+        self.run_with_sink(frames, stacked, errors, None, |_, count, output_buf| {
+            self.drain_output_into_vecs(output_buf, count, errors, &mut out);
+        })?;
+        Ok(out)
     }
 
     pub(super) fn run_1d(
@@ -1373,10 +1387,27 @@ impl Engine {
         out_intensity: &mut [f64],
         mut out_errors: Option<&mut [f64]>,
     ) -> Result<(), MetalError> {
+        let errors = out_errors.is_some();
+        let bins = self.bins;
+        self.run_bslz4_with_sink(chunks, dtype, errors, |offset, count, output_buf| {
+            let s_int = &mut out_intensity[offset * bins..(offset + count) * bins];
+            let s_err = out_errors
+                .as_deref_mut()
+                .map(|e| &mut e[offset * bins..(offset + count) * bins]);
+            self.drain_output(output_buf, count, errors, s_int, s_err);
+        })
+    }
+
+    fn run_bslz4_with_sink(
+        &self,
+        chunks: &[&[u8]],
+        dtype: Bslz4Dtype,
+        errors: bool,
+        mut drain: impl FnMut(usize, usize, &ProtocolObject<dyn MTLBuffer>),
+    ) -> Result<(), MetalError> {
         if chunks.is_empty() {
             return Ok(());
         }
-        let errors = out_errors.is_some();
         let elem_bytes = dtype.elem_bytes();
         let pixel_kind = match dtype {
             Bslz4Dtype::U16 => PixelKind::U16,
@@ -1544,17 +1575,7 @@ impl Engine {
                 ));
             }
 
-            let s_int = &mut out_intensity[offset * self.bins..(offset + count) * self.bins];
-            let s_err = out_errors
-                .as_deref_mut()
-                .map(|e| &mut e[offset * self.bins..(offset + count) * self.bins]);
-            self.drain_output(
-                slot.output_buf.as_ref().unwrap(),
-                count,
-                errors,
-                s_int,
-                s_err,
-            );
+            drain(offset, count, slot.output_buf.as_ref().unwrap());
             offset += count;
         }
         Ok(())
@@ -1569,10 +1590,11 @@ impl Engine {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
-        let mut intensity = vec![0.0_f64; chunks.len() * self.bins];
-        let mut errs = errors.then(|| vec![0.0_f64; chunks.len() * self.bins]);
-        self.run_bslz4_into(chunks, dtype, &mut intensity, errs.as_deref_mut())?;
-        Ok(split_results(intensity, errs, chunks.len(), self.bins))
+        let mut out = Vec::with_capacity(chunks.len());
+        self.run_bslz4_with_sink(chunks, dtype, errors, |_, count, output_buf| {
+            self.drain_output_into_vecs(output_buf, count, errors, &mut out);
+        })?;
+        Ok(out)
     }
 
     pub(super) fn run_bslz4_1d(
@@ -1594,31 +1616,61 @@ impl Engine {
     }
 }
 
-fn split_results(
-    intensity: Vec<f64>,
-    errs: Option<Vec<f64>>,
-    total: usize,
-    bins: usize,
-) -> Vec<(Vec<f64>, Option<Vec<f64>>)> {
-    let mut out = Vec::with_capacity(total);
-    match errs {
-        Some(err_vec) => {
-            for f in 0..total {
-                let s = f * bins;
-                out.push((
-                    intensity[s..s + bins].to_vec(),
-                    Some(err_vec[s..s + bins].to_vec()),
-                ));
-            }
-        }
-        None => {
-            for f in 0..total {
-                let s = f * bins;
-                out.push((intensity[s..s + bins].to_vec(), None));
-            }
-        }
+#[inline(always)]
+fn convert_bin(frame_raw: &[f32], b: usize, d: f64) -> f64 {
+    if d == 0.0 {
+        0.0
+    } else {
+        let i = b * 2;
+        (frame_raw[i] as f64 + frame_raw[i + 1] as f64) / d
     }
-    out
+}
+
+#[inline(always)]
+fn convert_bin_err(frame_raw: &[f32], b: usize, d: f64) -> (f64, f64) {
+    if d == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let i = b * 4;
+        let sig = frame_raw[i] as f64 + frame_raw[i + 1] as f64;
+        let var = frame_raw[i + 2] as f64 + frame_raw[i + 3] as f64;
+        (sig / d, var.max(0.0).sqrt() / d.abs())
+    }
+}
+
+fn drain_frame_into_vecs(
+    frame_raw: &[f32],
+    den: &[f64],
+    errors: bool,
+) -> (Vec<f64>, Option<Vec<f64>>) {
+    let bins = den.len();
+    let mut intensity = Vec::with_capacity(bins);
+    if errors {
+        let mut err = Vec::with_capacity(bins);
+        let i_dst = intensity.spare_capacity_mut();
+        let e_dst = err.spare_capacity_mut();
+        for b in 0..bins {
+            let (y, e) = convert_bin_err(frame_raw, b, den[b]);
+            i_dst[b].write(y);
+            e_dst[b].write(e);
+        }
+        // SAFETY: every element in `0..bins` was initialized in the loop above.
+        unsafe {
+            intensity.set_len(bins);
+            err.set_len(bins);
+        }
+        (intensity, Some(err))
+    } else {
+        let i_dst = intensity.spare_capacity_mut();
+        for b in 0..bins {
+            i_dst[b].write(convert_bin(frame_raw, b, den[b]));
+        }
+        // SAFETY: every element in `0..bins` was initialized in the loop above.
+        unsafe {
+            intensity.set_len(bins);
+        }
+        (intensity, None)
+    }
 }
 
 fn stage_frames_into(

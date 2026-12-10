@@ -131,6 +131,7 @@ impl Integrator {
         dim2: usize,
         n_points: usize,
         errors: bool,
+        parallel: bool,
     ) -> Option<[(Vec<f64>, Vec<f64>, Option<Vec<f64>>); 4]> {
         let view = self.for_shape(dim1, dim2);
         let normalization = view.normalization();
@@ -138,16 +139,19 @@ impl Integrator {
         let lut = view.ensure_lut1d(self.one_d_key(n_points));
         let results = match (self.fast_math, errors) {
             (true, false) => {
-                lut.integrate_batch4::<true, false, P>(signals, mask_data, &normalization)
+                lut.integrate_batch4::<true, false, P>(signals, mask_data, &normalization, parallel)
             }
             (true, true) => {
-                lut.integrate_batch4::<true, true, P>(signals, mask_data, &normalization)
+                lut.integrate_batch4::<true, true, P>(signals, mask_data, &normalization, parallel)
             }
-            (false, false) => {
-                lut.integrate_batch4::<false, false, P>(signals, mask_data, &normalization)
-            }
+            (false, false) => lut.integrate_batch4::<false, false, P>(
+                signals,
+                mask_data,
+                &normalization,
+                parallel,
+            ),
             (false, true) => {
-                lut.integrate_batch4::<false, true, P>(signals, mask_data, &normalization)
+                lut.integrate_batch4::<false, true, P>(signals, mask_data, &normalization, parallel)
             }
         }?;
         Some(results.map(|(r, y, e)| (r, y, errors.then_some(e))))

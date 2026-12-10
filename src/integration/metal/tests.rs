@@ -243,7 +243,13 @@ fn metal_2d_matches_cpu_including_subwarp_and_shared_zero_copy() {
         let plan = ai
             .prepare_metal2d(shape, n_rad, n_azim, None, &Metal2dOptions::new())
             .expect("prepare_metal2d");
-        assert_eq!(plan.engine.layout(), device::Layout::SubWarp);
+        let avg = plan.table_entries() / (n_rad * n_azim);
+        let expected_layout = if avg <= device::THREAD_MAX_ENTRIES_PER_BIN {
+            device::Layout::Thread
+        } else {
+            device::Layout::SubWarp
+        };
+        assert_eq!(plan.engine.layout(), expected_layout);
 
         // Allocate shared buffer for 4 frames (tests zero-copy binding!)
         let mut shared = plan
@@ -511,4 +517,87 @@ fn metal_flip_vertical_matches_flipped_detector_order() {
         .unwrap();
     assert_eq!(b_2d[0].intensity, r_det_2d.intensity);
     assert_eq!(b_2d[0].errors, r_det_2d.errors);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_2d_thread_layout_matches_cpu_and_batch_is_bit_identical() {
+    use super::sealed::Frames;
+    let shape = (128, 128);
+    // Prime-ish bin dimensions (not a multiple of 128) exercise tail-warp bounds.
+    let (n_rad, n_azim) = (65, 37);
+    let frames_f64: Vec<Vec<f64>> = (0..5)
+        .map(|f| synthetic_frame_f64(shape.0, shape.1, 200 + f))
+        .collect();
+    let frames_f32: Vec<Vec<f32>> = frames_f64
+        .iter()
+        .map(|fr| fr.iter().map(|&v| v as f32).collect())
+        .collect();
+    let frame_refs: Vec<&[f32]> = frames_f32.iter().map(|v| v.as_slice()).collect();
+
+    for method in [
+        IntegrationMethod::Counting,
+        IntegrationMethod::PixelSplit,
+        IntegrationMethod::PyfaiFull,
+        IntegrationMethod::Supersampled { n_ss: 4 },
+    ] {
+        let ai = test_integrator(method, shape);
+        for precision in [MetalPrecision::F32, MetalPrecision::F32Compensated] {
+            let options = Metal2dOptions::new().with_precision(precision);
+            let plan = ai
+                .prepare_metal2d(shape, n_rad, n_azim, None, &options)
+                .expect("prepare_metal2d");
+            let total_bins = n_rad * n_azim;
+            let mut out_int = vec![0.0_f64; frames_f32.len() * total_bins];
+            let mut out_err = vec![0.0_f64; frames_f32.len() * total_bins];
+            plan.engine
+                .run_into_with_layout(
+                    Frames::F32(&frame_refs),
+                    false,
+                    &mut out_int,
+                    Some(&mut out_err),
+                    Some(device::Layout::Thread),
+                )
+                .expect("thread layout 2D batch");
+
+            let (tol_rel, tol_abs) = match precision {
+                MetalPrecision::F32 => (2e-4, 1e-3),
+                MetalPrecision::F32Compensated => (2e-6, 1e-5),
+            };
+            for (f, fr) in frames_f64.iter().enumerate() {
+                let frame = make_frame(fr.clone(), shape);
+                let (cpu_int, cpu_err) = ai.integrate2d_with_errors(&frame, n_rad, n_azim);
+                let s = f * total_bins;
+                assert_close(
+                    &out_int[s..s + total_bins],
+                    &cpu_int,
+                    tol_rel,
+                    tol_abs,
+                    &format!("thread2d/{method:?}/{precision:?}/f{f}/int"),
+                );
+                assert_close(
+                    &out_err[s..s + total_bins],
+                    &cpu_err,
+                    tol_rel,
+                    tol_abs,
+                    &format!("thread2d/{method:?}/{precision:?}/f{f}/err"),
+                );
+
+                // Single-frame Thread layout must be bit-identical to batch Thread layout.
+                let mut one_int = vec![0.0_f64; total_bins];
+                let mut one_err = vec![0.0_f64; total_bins];
+                plan.engine
+                    .run_into_with_layout(
+                        Frames::F32(&[frame_refs[f]]),
+                        false,
+                        &mut one_int,
+                        Some(&mut one_err),
+                        Some(device::Layout::Thread),
+                    )
+                    .expect("thread layout 2D single");
+                assert_eq!(one_int, out_int[s..s + total_bins]);
+                assert_eq!(one_err, out_err[s..s + total_bins]);
+            }
+        }
+    }
 }

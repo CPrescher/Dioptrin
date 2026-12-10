@@ -388,8 +388,8 @@ impl PyIntegrator {
                 bins.n_azimuthal,
                 bins.azimuthal_range,
             );
-            let min_tiled = 4 * rayon::current_num_threads().max(1);
-            let use_tiled = frames.len() >= min_tiled
+            let parallel_within = (frames.len() / 4) < rayon::current_num_threads().max(1);
+            let use_tiled = frames.len() >= 4
                 && integrator.can_integrate2d_batch4(
                     dim1,
                     dim2,
@@ -424,6 +424,7 @@ impl PyIntegrator {
                                 bins.azimuthal_range,
                                 [y0, y1, y2, y3],
                                 Some([e0, e1, e2, e3]),
+                                parallel_within,
                             );
                             if !ok {
                                 return Err(
@@ -469,6 +470,7 @@ impl PyIntegrator {
                                 bins.azimuthal_range,
                                 [y0, y1, y2, y3],
                                 None,
+                                parallel_within,
                             );
                             if !ok {
                                 return Err(
@@ -718,11 +720,11 @@ impl PyIntegrator {
                 .map(|&(_, dim1, dim2)| (dim1, dim2));
             if let Some((dim1, dim2)) = uniform {
                 integrator.prepare1d(dim1, dim2, n_points);
-                let min_tiled = 4 * rayon::current_num_threads().max(1);
                 if !azimuthal_std
-                    && frames.len() >= min_tiled
+                    && frames.len() >= 4
                     && integrator.can_integrate1d_batch4(dim1, dim2, n_points, errors)
                 {
+                    let parallel_within = (frames.len() / 4) < rayon::current_num_threads().max(1);
                     let n_tiled = (frames.len() / 4) * 4;
                     let mut out: Vec<BatchEntry> = frames[..n_tiled]
                         .par_chunks_exact(4)
@@ -736,6 +738,7 @@ impl PyIntegrator {
                                     dim2,
                                     n_points,
                                     errors,
+                                    parallel_within,
                                 )
                                 .expect("can_integrate1d_batch4 pre-checked eligibility");
                             batch
@@ -889,92 +892,90 @@ impl PyIntegrator {
                         frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2))
                     })
                     .map(|&(_, dim1, dim2)| (dim1, dim2));
-                if let Some((dim1, dim2)) = uniform {
-                    let min_tiled = 4 * rayon::current_num_threads().max(1);
-                    if frames.len() >= min_tiled
-                        && integrator.can_integrate2d_batch4(
+                if let Some((dim1, dim2)) = uniform
+                    && frames.len() >= 4
+                    && integrator.can_integrate2d_batch4(
+                        dim1,
+                        dim2,
+                        bins.n_radial,
+                        bins.n_azimuthal,
+                        bins.azimuthal_range,
+                        bins.errors,
+                    )
+                {
+                    let parallel_within = (frames.len() / 4) < rayon::current_num_threads().max(1);
+                    let az_axes = bins.azimuthal_range.and_then(|range| {
+                        integrator.azimuthal_range_axes_2d(
                             dim1,
                             dim2,
                             bins.n_radial,
                             bins.n_azimuthal,
-                            bins.azimuthal_range,
-                            bins.errors,
+                            range,
                         )
-                    {
-                        let az_axes = bins.azimuthal_range.and_then(|range| {
-                            integrator.azimuthal_range_axes_2d(
-                                dim1,
-                                dim2,
-                                bins.n_radial,
-                                bins.n_azimuthal,
-                                range,
-                            )
-                        });
-                        let n_tiled = (frames.len() / 4) * 4;
-                        let mut out: Vec<BatchEntry> = frames[..n_tiled]
-                            .par_chunks_exact(4)
-                            .enumerate()
-                            .flat_map(|(chunk_idx, chunk)| {
-                                let base = chunk_idx * 4;
-                                let batch = integrator
-                                    .try_integrate2d_batch4(
-                                        [chunk[0].0, chunk[1].0, chunk[2].0, chunk[3].0],
-                                        dim1,
-                                        dim2,
-                                        bins.n_radial,
-                                        bins.n_azimuthal,
-                                        bins.azimuthal_range,
-                                        bins.errors,
-                                    )
-                                    .expect("can_integrate2d_batch4 pre-checked eligibility");
-                                batch
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(j, (intensity, errs))| {
-                                        let res = if let Some((ref rad, ref az)) = az_axes {
-                                            PyIntegrationResult::from_azimuthal_range_2d(
-                                                crate::integration::AzimuthalRange2dResult {
-                                                    intensity,
-                                                    errors: errs,
-                                                    radial: rad.clone(),
-                                                    azimuthal: az.clone(),
-                                                },
+                    });
+                    let n_tiled = (frames.len() / 4) * 4;
+                    let mut out: Vec<BatchEntry> = frames[..n_tiled]
+                        .par_chunks_exact(4)
+                        .enumerate()
+                        .flat_map(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * 4;
+                            let batch = integrator
+                                .try_integrate2d_batch4(
+                                    [chunk[0].0, chunk[1].0, chunk[2].0, chunk[3].0],
+                                    dim1,
+                                    dim2,
+                                    bins.n_radial,
+                                    bins.n_azimuthal,
+                                    bins.azimuthal_range,
+                                    bins.errors,
+                                    parallel_within,
+                                )
+                                .expect("can_integrate2d_batch4 pre-checked eligibility");
+                            batch
+                                .into_iter()
+                                .enumerate()
+                                .map(|(j, (intensity, errs))| {
+                                    let res = if let Some((ref rad, ref az)) = az_axes {
+                                        PyIntegrationResult::from_azimuthal_range_2d(
+                                            crate::integration::AzimuthalRange2dResult {
+                                                intensity,
+                                                errors: errs,
+                                                radial: rad.clone(),
+                                                azimuthal: az.clone(),
+                                            },
+                                            bins.n_radial,
+                                            bins.n_azimuthal,
+                                        )
+                                    } else {
+                                        match errs {
+                                            Some(e) => PyIntegrationResult::from_2d_with_errors(
+                                                intensity,
+                                                e,
                                                 bins.n_radial,
                                                 bins.n_azimuthal,
                                             )
-                                        } else {
-                                            match errs {
-                                                Some(e) => {
-                                                    PyIntegrationResult::from_2d_with_errors(
-                                                        intensity,
-                                                        e,
-                                                        bins.n_radial,
-                                                        bins.n_azimuthal,
-                                                    )
-                                                    .with_radial(radial.clone())
-                                                }
-                                                None => PyIntegrationResult::from_2d(
-                                                    intensity,
-                                                    bins.n_radial,
-                                                    bins.n_azimuthal,
-                                                )
-                                                .with_radial(radial.clone()),
-                                            }
-                                        };
-                                        BatchEntry {
-                                            filename: format!("array[{}]", base + j),
-                                            result: Some(res),
-                                            error: None,
+                                            .with_radial(radial.clone()),
+                                            None => PyIntegrationResult::from_2d(
+                                                intensity,
+                                                bins.n_radial,
+                                                bins.n_azimuthal,
+                                            )
+                                            .with_radial(radial.clone()),
                                         }
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect();
-                        if n_tiled < frames.len() {
-                            out.par_extend((n_tiled..frames.len()).into_par_iter().map(integrate));
-                        }
-                        return out;
+                                    };
+                                    BatchEntry {
+                                        filename: format!("array[{}]", base + j),
+                                        result: Some(res),
+                                        error: None,
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    if n_tiled < frames.len() {
+                        out.par_extend((n_tiled..frames.len()).into_par_iter().map(integrate));
                     }
+                    return out;
                 }
                 (0..frames.len()).into_par_iter().map(integrate).collect()
             }));
@@ -2075,13 +2076,14 @@ impl PyIntegrator {
                         .map(|&(_, dim1, dim2)| (dim1, dim2));
                     if let Some((dim1, dim2)) = uniform {
                         self.integrator.prepare1d(dim1, dim2, n_points);
-                        let min_tiled = 4 * rayon::current_num_threads().max(1);
                         if !azimuthal_std
-                            && frames.len() >= min_tiled
+                            && frames.len() >= 4
                             && self
                                 .integrator
                                 .can_integrate1d_batch4(dim1, dim2, n_points, errors)
                         {
+                            let parallel_within =
+                                (frames.len() / 4) < rayon::current_num_threads().max(1);
                             let n_tiled = (frames.len() / 4) * 4;
                             let mut out: Vec<BatchEntry> = frames[..n_tiled]
                                 .par_chunks_exact(4)
@@ -2096,6 +2098,7 @@ impl PyIntegrator {
                                             dim2,
                                             n_points,
                                             errors,
+                                            parallel_within,
                                         )
                                         .expect("can_integrate1d_batch4 pre-checked eligibility");
                                     batch

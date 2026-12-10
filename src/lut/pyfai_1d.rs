@@ -72,33 +72,112 @@ pub fn build_lut1d_pyfai_csr(
         [a, d, c, b].map(|i| (r[i], azi[i]))
     };
     let sign = corner_sign(g, (0..g.size()).into_par_iter().map(polygon));
-    let mut buckets = vec![Vec::<(usize, f64)>::new(); bins];
-    let mut entries = 0usize;
-    for pixel in 0..g.size() {
-        let poly = polygon(pixel);
-        let contributions = if singular(&poly) {
-            sample(g, pixel, unit, &grid, clamp_low)
-        } else {
-            split1d(poly, &grid, azimuth.is_some(), sign)
-        };
-        entries += contributions.len();
+    const BLOCK: usize = 32_768;
+    let n_blocks = g.size().div_ceil(BLOCK);
+    let mut row_ptr = vec![0];
+    let (col_idx, weights) = if g.size() > BLOCK
+        && n_blocks.saturating_mul(bins) <= 4_194_304
+        && rayon::current_thread_index().is_none()
+    {
+        type BlockContributions = (Vec<u32>, Vec<(u32, usize, f64)>);
+        let blocks: Vec<BlockContributions> = (0..n_blocks)
+            .into_par_iter()
+            .map(|b_idx| {
+                let start = b_idx * BLOCK;
+                let end = (start + BLOCK).min(g.size());
+                let mut counts = vec![0u32; bins];
+                let mut entries = Vec::with_capacity((end - start) * 2);
+                for pixel in start..end {
+                    let poly = polygon(pixel);
+                    let contributions = if singular(&poly) {
+                        sample(g, pixel, unit, &grid, clamp_low)
+                    } else {
+                        split1d(poly, &grid, azimuth.is_some(), sign)
+                    };
+                    for (bin, weight) in contributions {
+                        counts[bin] += 1;
+                        entries.push((bin as u32, pixel, weight));
+                    }
+                }
+                (counts, entries)
+            })
+            .collect();
+
+        let entries: usize = blocks.iter().map(|(_, e)| e.len()).sum();
         if entries > 64 * 1024 * 1024 {
             return Err("pyFAI-compatible splitting exceeds the 64-million-entry memory bound; reduce binning.".into());
         }
-        for (bin, weight) in contributions {
-            buckets[bin].push((pixel, weight));
+
+        let mut block_offsets = vec![0u32; n_blocks * bins];
+        let mut cursor = 0usize;
+        for bin in 0..bins {
+            for (b_idx, (counts, _)) in blocks.iter().enumerate() {
+                block_offsets[b_idx * bins + bin] = cursor as u32;
+                cursor += counts[bin] as usize;
+            }
+            row_ptr.push(cursor);
         }
-    }
-    let mut row_ptr = vec![0];
-    let mut col_idx = Vec::with_capacity(entries);
-    let mut weights = Vec::with_capacity(entries);
-    for bucket in buckets {
-        for (pixel, weight) in bucket {
-            col_idx.push(pixel);
-            weights.push(weight);
+        debug_assert_eq!(cursor, entries);
+
+        let mut col_idx = vec![0usize; entries];
+        let mut weights = vec![0.0f64; entries];
+
+        #[derive(Clone, Copy)]
+        struct SyncPtr<T>(*mut T);
+        // SAFETY: each block writes only to its disjoint `[block_offsets[b, bin], +counts[b, bin])`
+        // subrange computed by the deterministic prefix sum above.
+        unsafe impl<T> Send for SyncPtr<T> {}
+        unsafe impl<T> Sync for SyncPtr<T> {}
+
+        let col_ptr = SyncPtr(col_idx.as_mut_ptr());
+        let w_ptr = SyncPtr(weights.as_mut_ptr());
+        blocks
+            .into_par_iter()
+            .zip(block_offsets.par_chunks_exact_mut(bins))
+            .for_each(|((_, block_entries), offsets)| {
+                let c_base = col_ptr;
+                let w_base = w_ptr;
+                for (bin, pixel, weight) in block_entries {
+                    let b = bin as usize;
+                    let pos = offsets[b] as usize;
+                    offsets[b] += 1;
+                    // SAFETY: `pos < entries` and disjoint across all blocks.
+                    unsafe {
+                        *c_base.0.add(pos) = pixel;
+                        *w_base.0.add(pos) = weight;
+                    }
+                }
+            });
+        (col_idx, weights)
+    } else {
+        let mut buckets = vec![Vec::<(usize, f64)>::new(); bins];
+        let mut entries = 0usize;
+        for pixel in 0..g.size() {
+            let poly = polygon(pixel);
+            let contributions = if singular(&poly) {
+                sample(g, pixel, unit, &grid, clamp_low)
+            } else {
+                split1d(poly, &grid, azimuth.is_some(), sign)
+            };
+            entries += contributions.len();
+            if entries > 64 * 1024 * 1024 {
+                return Err("pyFAI-compatible splitting exceeds the 64-million-entry memory bound; reduce binning.".into());
+            }
+            for (bin, weight) in contributions {
+                buckets[bin].push((pixel, weight));
+            }
         }
-        row_ptr.push(col_idx.len());
-    }
+        let mut col_idx = Vec::with_capacity(entries);
+        let mut weights = Vec::with_capacity(entries);
+        for bucket in buckets {
+            for (pixel, weight) in bucket {
+                col_idx.push(pixel);
+                weights.push(weight);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        (col_idx, weights)
+    };
     Ok(Lut1d {
         row_ptr,
         col_idx,
@@ -878,5 +957,66 @@ mod integration_tests {
             .map(|(s, n)| if n == 0. { 0. } else { s / n })
             .collect();
         close(&cake, &expected);
+    }
+
+    #[test]
+    fn parallel_1d_pyfai_lut_is_bit_identical_across_thread_counts() {
+        let mut p = Poni::new();
+        (p.pixel1, p.pixel2, p.distance, p.wavelength) = (7.5e-5, 7.5e-5, 0.08, 0.5e-10);
+        p.poni1 = 256.0 * p.pixel1 * 0.47;
+        p.poni2 = 256.0 * p.pixel2 * 0.53;
+        p.rot1 = 0.012;
+        p.rot2 = -0.008;
+        let g = Geometry::new(256, 256, p);
+
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let l1 = pool1.install(|| build_lut1d_pyfai_csr(&g, RadialUnit::TthDeg, 200, None, None));
+        let l4 = pool4.install(|| build_lut1d_pyfai_csr(&g, RadialUnit::TthDeg, 200, None, None));
+        let direct = build_lut1d_pyfai_csr(&g, RadialUnit::TthDeg, 200, None, None).unwrap();
+        let l1 = l1.unwrap();
+        let l4 = l4.unwrap();
+        // Inside a pool (`current_thread_index().is_some()`), it takes the serial fallback;
+        // outside (`direct`), it takes the parallel block path. Both must be bit-identical.
+        assert_eq!(l1.row_ptr, direct.row_ptr);
+        assert_eq!(l1.col_idx, direct.col_idx);
+        assert_eq!(
+            l1.values
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            direct
+                .values
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(l4.row_ptr, direct.row_ptr);
+        assert_eq!(l4.col_idx, direct.col_idx);
+        assert_eq!(
+            l4.values
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            direct
+                .values
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -166,8 +166,74 @@ impl PreparedCsr {
         };
         self.fixed
             .get_or_init(|| {
-                if mask.iter().all(|&x| x == 0) {
+                let parallel =
+                    rayon::current_thread_index().is_none() && self.col_idx_len() >= 262_144;
+                let all_zero = if parallel {
+                    mask.par_iter().all(|&x| x == 0)
+                } else {
+                    mask.iter().all(|&x| x == 0)
+                };
+                if all_zero {
                     return None;
+                }
+                if parallel {
+                    let nbins = self.row_ptr.len() - 1;
+                    let counts: Vec<usize> = (0..nbins)
+                        .into_par_iter()
+                        .map(|r| {
+                            let mut c = 0usize;
+                            for k in self.row_ptr[r]..self.row_ptr[r + 1] {
+                                if mask[self.col_idx.get(k)] == 0 {
+                                    c += 1;
+                                }
+                            }
+                            c
+                        })
+                        .collect();
+                    let mut row_ptr = Vec::with_capacity(nbins + 1);
+                    row_ptr.push(0);
+                    let mut total = 0usize;
+                    for c in counts {
+                        total += c;
+                        row_ptr.push(total);
+                    }
+                    let mut columns = vec![0usize; total];
+                    let mut weights = self.values.as_ref().map(|_| vec![0.0f64; total]);
+                    const ROW_BLOCK: usize = 1024;
+                    let mut blocks = Vec::with_capacity(nbins.div_ceil(ROW_BLOCK));
+                    let mut cols_rest = columns.as_mut_slice();
+                    let has_weights = weights.is_some();
+                    let mut vals_rest = weights.as_deref_mut().unwrap_or(&mut []);
+                    for start in (0..nbins).step_by(ROW_BLOCK) {
+                        let end = (start + ROW_BLOCK).min(nbins);
+                        let len = row_ptr[end] - row_ptr[start];
+                        let (cols, cols_tail) = std::mem::take(&mut cols_rest).split_at_mut(len);
+                        cols_rest = cols_tail;
+                        let vals = if has_weights {
+                            let (v, v_tail) = std::mem::take(&mut vals_rest).split_at_mut(len);
+                            vals_rest = v_tail;
+                            Some(v)
+                        } else {
+                            None
+                        };
+                        blocks.push((start..end, cols, vals));
+                    }
+                    blocks.into_par_iter().for_each(|(range, cols, mut vals)| {
+                        let mut pos = 0usize;
+                        for r in range {
+                            for k in self.row_ptr[r]..self.row_ptr[r + 1] {
+                                let pixel = self.col_idx.get(k);
+                                if mask[pixel] == 0 {
+                                    cols[pos] = pixel;
+                                    if let Some(v) = vals.as_deref_mut() {
+                                        v[pos] = self.values.as_ref().unwrap()[k];
+                                    }
+                                    pos += 1;
+                                }
+                            }
+                        }
+                    });
+                    return Some(Box::new(Self::new(row_ptr, columns, weights)));
                 }
                 let mut row_ptr = Vec::with_capacity(self.row_ptr.len());
                 let mut columns = Vec::with_capacity(self.col_idx_len());
@@ -239,19 +305,36 @@ impl PreparedCsr {
             }
             // Serial initialization cannot block a Rayon worker waiting for work
             // queued behind another worker initializing this same OnceLock.
+            let nbins = self.row_ptr.len() - 1;
+            let parallel = rayon::current_thread_index().is_none() && nbins >= 4096;
             macro_rules! build {
                 ($cols:expr) => {
-                    (0..self.row_ptr.len() - 1)
-                        .map(|i| {
-                            self.sum::<_, f64, FAST, false, true, false, false>(
-                                i,
-                                $cols,
-                                mask,
-                                &[],
-                                norm,
-                            )[1]
-                        })
-                        .collect()
+                    if parallel {
+                        (0..nbins)
+                            .into_par_iter()
+                            .map(|i| {
+                                self.sum::<_, f64, FAST, false, true, false, false>(
+                                    i,
+                                    $cols,
+                                    mask,
+                                    &[],
+                                    norm,
+                                )[1]
+                            })
+                            .collect()
+                    } else {
+                        (0..nbins)
+                            .map(|i| {
+                                self.sum::<_, f64, FAST, false, true, false, false>(
+                                    i,
+                                    $cols,
+                                    mask,
+                                    &[],
+                                    norm,
+                                )[1]
+                            })
+                            .collect()
+                    }
                 };
             }
             match &self.col_idx {
@@ -382,7 +465,38 @@ impl PreparedCsr {
         signals: [&[P]; 4],
         norm: &[f64],
         out_y: [&mut [f64]; 4],
-        mut out_e: Option<[&mut [f64]; 4]>,
+        out_e: Option<[&mut [f64]; 4]>,
+        parallel_rows: bool,
+    ) {
+        let [y0, y1, y2, y3] = out_y;
+        self.cached_results_batch4_uninit::<FAST, VAR, P>(
+            signals,
+            norm,
+            [
+                slice_as_uninit_mut(y0),
+                slice_as_uninit_mut(y1),
+                slice_as_uninit_mut(y2),
+                slice_as_uninit_mut(y3),
+            ],
+            out_e.map(|[e0, e1, e2, e3]| {
+                [
+                    slice_as_uninit_mut(e0),
+                    slice_as_uninit_mut(e1),
+                    slice_as_uninit_mut(e2),
+                    slice_as_uninit_mut(e3),
+                ]
+            }),
+            parallel_rows,
+        );
+    }
+
+    fn cached_results_batch4_uninit<const FAST: bool, const VAR: bool, P: Pixel>(
+        &self,
+        signals: [&[P]; 4],
+        norm: &[f64],
+        out_y: [&mut [std::mem::MaybeUninit<f64>]; 4],
+        out_e: Option<[&mut [std::mem::MaybeUninit<f64>]; 4]>,
+        parallel_rows: bool,
     ) {
         let cached = self.normalization::<FAST>(None, norm);
         for s in signals {
@@ -400,9 +514,13 @@ impl PreparedCsr {
                 assert_eq!(e.len(), nbins, "output error slice length mismatch");
             }
         }
-        macro_rules! run_rows {
-            ($cols:expr, $weights:expr, $weighted:expr) => {{
-                for i in 0..nbins {
+        macro_rules! run_strip {
+            ($cols:expr, $weights:expr, $weighted:expr, $row_start:expr, $y:expr, $e:expr) => {{
+                let [y0, y1, y2, y3] = $y;
+                let mut e_opt: Option<[&mut [std::mem::MaybeUninit<f64>]; 4]> = $e;
+                let row_start = $row_start;
+                for local in 0..y0.len() {
+                    let i = row_start + local;
                     let start = self.row_ptr[i];
                     let end = self.row_ptr[i + 1];
                     let (sig, var) = if FAST && VAR {
@@ -413,13 +531,71 @@ impl PreparedCsr {
                         )
                     };
                     let n = cached[i];
-                    for f in 0..4 {
-                        let (y, e) = normalize_bin::<VAR>(sig[f], n, var[f]);
-                        out_y[f][i] = y;
-                        if VAR {
-                            out_e.as_mut().unwrap()[f][i] = e;
-                        }
+                    let (y0v, e0v) = normalize_bin::<VAR>(sig[0], n, var[0]);
+                    let (y1v, e1v) = normalize_bin::<VAR>(sig[1], n, var[1]);
+                    let (y2v, e2v) = normalize_bin::<VAR>(sig[2], n, var[2]);
+                    let (y3v, e3v) = normalize_bin::<VAR>(sig[3], n, var[3]);
+                    y0[local].write(y0v);
+                    y1[local].write(y1v);
+                    y2[local].write(y2v);
+                    y3[local].write(y3v);
+                    if VAR {
+                        let [e0, e1, e2, e3] = e_opt.as_mut().unwrap();
+                        e0[local].write(e0v);
+                        e1[local].write(e1v);
+                        e2[local].write(e2v);
+                        e3[local].write(e3v);
                     }
+                }
+            }};
+        }
+        macro_rules! run_rows {
+            ($cols:expr, $weights:expr, $weighted:expr) => {{
+                if parallel_rows && nbins >= 256 {
+                    let strip = (nbins / (rayon::current_num_threads().max(1) * 2)).clamp(64, 4096);
+                    let [y0, y1, y2, y3] = out_y;
+                    if VAR {
+                        let [e0, e1, e2, e3] = out_e.unwrap();
+                        y0.par_chunks_mut(strip)
+                            .zip(y1.par_chunks_mut(strip))
+                            .zip(y2.par_chunks_mut(strip))
+                            .zip(y3.par_chunks_mut(strip))
+                            .zip(e0.par_chunks_mut(strip))
+                            .zip(e1.par_chunks_mut(strip))
+                            .zip(e2.par_chunks_mut(strip))
+                            .zip(e3.par_chunks_mut(strip))
+                            .enumerate()
+                            .for_each(
+                                |(idx, (((((((cy0, cy1), cy2), cy3), ce0), ce1), ce2), ce3))| {
+                                    run_strip!(
+                                        $cols,
+                                        $weights,
+                                        $weighted,
+                                        idx * strip,
+                                        [cy0, cy1, cy2, cy3],
+                                        Some([ce0, ce1, ce2, ce3])
+                                    );
+                                },
+                            );
+                    } else {
+                        y0.par_chunks_mut(strip)
+                            .zip(y1.par_chunks_mut(strip))
+                            .zip(y2.par_chunks_mut(strip))
+                            .zip(y3.par_chunks_mut(strip))
+                            .enumerate()
+                            .for_each(|(idx, (((cy0, cy1), cy2), cy3))| {
+                                run_strip!(
+                                    $cols,
+                                    $weights,
+                                    $weighted,
+                                    idx * strip,
+                                    [cy0, cy1, cy2, cy3],
+                                    None
+                                );
+                            });
+                    }
+                } else {
+                    run_strip!($cols, $weights, $weighted, 0, out_y, out_e);
                 }
             }};
         }
@@ -438,31 +614,51 @@ impl PreparedCsr {
         &self,
         signals: [&[P]; 4],
         norm: &[f64],
+        parallel_rows: bool,
     ) -> [(Vec<f64>, Vec<f64>); 4] {
         let nbins = self.row_ptr.len() - 1;
-        let mut intensities: [Vec<f64>; 4] = std::array::from_fn(|_| vec![0.0; nbins]);
-        let mut errors: [Vec<f64>; 4] =
-            std::array::from_fn(|_| if VAR { vec![0.0; nbins] } else { Vec::new() });
+        let mut intensities: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(nbins));
+        let mut errors: [Vec<f64>; 4] = std::array::from_fn(|_| {
+            if VAR {
+                Vec::with_capacity(nbins)
+            } else {
+                Vec::new()
+            }
+        });
         {
             let [y0, y1, y2, y3] = &mut intensities;
             let [e0, e1, e2, e3] = &mut errors;
-            let out_e = VAR.then_some([
-                e0.as_mut_slice(),
-                e1.as_mut_slice(),
-                e2.as_mut_slice(),
-                e3.as_mut_slice(),
-            ]);
-            self.cached_results_batch4_into::<FAST, VAR, P>(
+            let out_e = VAR.then(|| {
+                [
+                    &mut e0.spare_capacity_mut()[..nbins],
+                    &mut e1.spare_capacity_mut()[..nbins],
+                    &mut e2.spare_capacity_mut()[..nbins],
+                    &mut e3.spare_capacity_mut()[..nbins],
+                ]
+            });
+            self.cached_results_batch4_uninit::<FAST, VAR, P>(
                 signals,
                 norm,
                 [
-                    y0.as_mut_slice(),
-                    y1.as_mut_slice(),
-                    y2.as_mut_slice(),
-                    y3.as_mut_slice(),
+                    &mut y0.spare_capacity_mut()[..nbins],
+                    &mut y1.spare_capacity_mut()[..nbins],
+                    &mut y2.spare_capacity_mut()[..nbins],
+                    &mut y3.spare_capacity_mut()[..nbins],
                 ],
                 out_e,
+                parallel_rows,
             );
+        }
+        // SAFETY: `cached_results_batch4_uninit` writes every element in `0..nbins`.
+        unsafe {
+            for y in &mut intensities {
+                y.set_len(nbins);
+            }
+            if VAR {
+                for e in &mut errors {
+                    e.set_len(nbins);
+                }
+            }
         }
         let mut it_i = intensities.into_iter();
         let mut it_e = errors.into_iter();
@@ -688,24 +884,20 @@ impl Prepared1d {
     }
 
     /// Returns whether `integrate_batch4` will take the tiled path for `(fast, var)`.
-    pub(crate) fn can_batch4(&self, fast: bool, var: bool) -> bool {
-        if self.csr.mode != MaskMode::Fixed {
-            return false;
-        }
-        if fast && self.csr.fixed_csc_enabled && self.csr.prefer_csc {
-            return true;
-        }
-        !(fast && var)
+    pub(crate) fn can_batch4(&self, _fast: bool, _var: bool) -> bool {
+        self.csr.mode == MaskMode::Fixed
     }
 
     /// 4-frame SIMD-tiled fixed-mask 1D integration on both fast CSC and CSR
-    /// (fast or strict) paths. Returns `None` for dynamic masks or CSR `fast && var`.
+    /// (fast or strict, intensity or intensity and errors) paths. Returns `None`
+    /// for dynamic masks.
     #[allow(clippy::type_complexity)]
     pub(crate) fn integrate_batch4<const FAST: bool, const VAR: bool, P: Pixel>(
         &self,
         signals: [&[P]; 4],
         mask: Option<&[u8]>,
         norm: &[f64],
+        parallel: bool,
     ) -> Option<[(Vec<f64>, Vec<f64>, Vec<f64>); 4]> {
         if self.csr.mode != MaskMode::Fixed {
             return None;
@@ -721,17 +913,11 @@ impl Prepared1d {
                 .fixed_pixels
                 .get_or_init(|| csc.active_pixels(mask));
             let cached_norm = self.csr.normalization::<true>(mask, norm);
-            let out = csc.fixed_results_batch4::<VAR, P>(signals, pixels, cached_norm);
+            let out = csc.fixed_results_batch4::<VAR, P>(signals, pixels, cached_norm, parallel);
             return Some(out.map(|(y, e)| (bins.clone(), y, e)));
         }
-        if FAST && VAR {
-            // The 1D CSR layout does not tile fast math with errors yet; callers
-            // use the untiled per-frame CSR path. It could reuse
-            // `row_batch4_fast_var` (as 2D does), but that is not benchmarked.
-            return None;
-        }
         let table = self.csr.fixed_table(mask);
-        let out = table.cached_results_batch4::<FAST, VAR, P>(signals, norm);
+        let out = table.cached_results_batch4::<FAST, VAR, P>(signals, norm, parallel);
         Some(out.map(|(y, e)| (bins.clone(), y, e)))
     }
     /// Strict CSR fallback for independently supplied variances. Preserve every
@@ -920,12 +1106,13 @@ impl Prepared2d {
         norm: &[f64],
         out_y: [&mut [f64]; 4],
         out_e: Option<[&mut [f64]; 4]>,
+        parallel: bool,
     ) -> bool {
         if !self.can_batch4(FAST, VAR) {
             return false;
         }
         let table = self.csr.fixed_table(mask);
-        table.cached_results_batch4_into::<FAST, VAR, P>(signals, norm, out_y, out_e);
+        table.cached_results_batch4_into::<FAST, VAR, P>(signals, norm, out_y, out_e, parallel);
         true
     }
 
@@ -937,12 +1124,13 @@ impl Prepared2d {
         signals: [&[P]; 4],
         mask: Option<&[u8]>,
         norm: &[f64],
+        parallel: bool,
     ) -> Option<[(Vec<f64>, Vec<f64>); 4]> {
         if !self.can_batch4(FAST, VAR) {
             return None;
         }
         let table = self.csr.fixed_table(mask);
-        Some(table.cached_results_batch4::<FAST, VAR, P>(signals, norm))
+        Some(table.cached_results_batch4::<FAST, VAR, P>(signals, norm, parallel))
     }
     pub(crate) fn integrate_pixels<const FAST: bool, const VAR: bool, P: Pixel>(
         &self,
@@ -993,6 +1181,18 @@ fn normalize_bin<const VAR: bool>(signal: f64, norm: f64, variance: f64) -> (f64
         variance / (norm * norm)
     };
     (intensity, v.max(0.0).sqrt())
+}
+
+#[inline]
+fn slice_as_uninit_mut(slice: &mut [f64]) -> &mut [std::mem::MaybeUninit<f64>] {
+    // SAFETY: `MaybeUninit<f64>` has identical size/alignment to `f64`, and the
+    // callee initializes every element before returning.
+    unsafe {
+        std::slice::from_raw_parts_mut(
+            slice.as_mut_ptr().cast::<std::mem::MaybeUninit<f64>>(),
+            slice.len(),
+        )
+    }
 }
 
 #[inline(always)]
@@ -1256,6 +1456,9 @@ fn row_batch4_fast_var<I: PixelIndex, P: Pixel, const WEIGHT: bool>(
                     (*s2.add(j)).to_f64(),
                     (*s3.add(j)).to_f64(),
                 ];
+                // `f64::max` allows LLVM's SLP vectorizer to pair variance
+                // accumulators in NEON registers with zero spills on AArch64;
+                // `if x > 0.0 { x } else { 0.0 }` breaks pairing and spills.
                 let xx = [
                     x[0],
                     x[1],
