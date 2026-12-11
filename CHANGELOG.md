@@ -5,6 +5,36 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.5] - 2026-12-11
+
+### Performance
+
+- **CPU batch integration and LUT building** (#108):
+  - Lowered the 4-frame batch (`batch4`) threshold from `4 * threads` to `4`
+    frames with nested Rayon strip/chunk parallelism across 1D/2D CSR and CSC
+    kernels.
+  - Enabled 1D CSR `FAST && VAR` `batch4` tiling, switched `PreparedCsr` 4-frame
+    scratch buffers to uninitialized `MaybeUninit<f64>` allocation, and
+    interleaved `(sig, var)` accumulators in `Csc::fixed_results_batch4` with
+    32 MiB memory-bounded parallel chunks.
+  - Parallelized `build_lut1d_pyfai_csr`, `PreparedCsr::fixed_table`, and
+    `PreparedCsr::normalization`.
+- **Metal GPU integration** (#108):
+  - Added direct uninitialized output draining (`run_with_sink` /
+    `run_bslz4_with_sink`) and 1-thread-per-bin `Layout::Thread` dispatch for
+    sparse 2D tables (`<= 10` entries/bin).
+  - Added zero-copy pointer-table (`PTR_TABLE` / `MTLGPUAddress`) and contiguous
+    list-of-arrays dispatch across input dtypes, plus a gated bit-exact
+    IEEE-754 `f64_bits_to_f32` / `integrate_f64` kernel.
+- **CUDA GPU integration** (#109):
+  - Skipped `CheckFinite` normalization checks for integer pixel inputs in
+    `src/integration/cuda/kernels.cu`.
+  - Added 1-thread-per-bin `Layout::Thread` dispatch (`BinsPerBlock = 128`,
+    `THREAD_MAX_ENTRIES_PER_BIN = 4`) for sparse 2D tables.
+  - Switched CUDA device output when `Variance == true` from interleaved
+    `[I, σ]` pairs to planar per-frame `[I..., σ...]` layout with contiguous
+    host drain, and updated the precompiled `src/integration/cuda/kernels.ptx.gz`.
+
 ## [0.20.4] - 2026-12-05
 
 ### Fixed

@@ -1,6 +1,6 @@
 [project]
 name = "dioptrin"
-version = "0.20.4"
+version = "0.20.5"
 description = "Fast open-source diffraction integration powered by Rust"
 readme = "README-pypi.md"
 license = "MIT"
