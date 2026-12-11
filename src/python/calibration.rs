@@ -1624,6 +1624,7 @@ impl PyDistortionResult {
             d.set_item("col_index", m.col_index)?;
             d.set_item("dd1_px", m.dd1_px)?;
             d.set_item("dd2_px", m.dd2_px)?;
+            d.set_item("rot_rad", m.rot_rad)?;
             d.set_item("dz_m", m.dz_m)?;
             d.set_item("n_points", m.n_points)?;
             list.append(d)?;
@@ -1710,6 +1711,7 @@ fn parse_distortion_model(
     gap_height: usize,
     gap_width: usize,
     fit_z: bool,
+    fit_rotation: bool,
     regularization: f64,
 ) -> PyResult<DistortionModel> {
     match model.to_ascii_lowercase().as_str() {
@@ -1734,6 +1736,7 @@ fn parse_distortion_model(
                 gap_height,
                 gap_width,
                 fit_z,
+                fit_rotation,
                 regularization,
             })
         }
@@ -1778,6 +1781,7 @@ fn parse_distortion_mask(fix: Option<&Bound<'_, PyList>>) -> PyResult<ParamMask>
     gap_height=0,
     gap_width=0,
     fit_z=false,
+    fit_rotation=false,
     regularization=1e-2,
     huber_c_px=1.5,
     refine_poni=true,
@@ -1802,6 +1806,7 @@ pub fn estimate_distortion_py(
     gap_height: usize,
     gap_width: usize,
     fit_z: bool,
+    fit_rotation: bool,
     regularization: f64,
     huber_c_px: f64,
     refine_poni: bool,
@@ -1831,6 +1836,7 @@ pub fn estimate_distortion_py(
         gap_height,
         gap_width,
         fit_z,
+        fit_rotation,
         regularization,
     )?;
     let refine_mask = parse_distortion_mask(fix)?;
@@ -1888,6 +1894,7 @@ fn poni_to_py_dict<'py>(py: Python<'py>, p: &Poni) -> PyResult<Bound<'py, PyDict
     gap_height=0,
     gap_width=0,
     fit_z=false,
+    fit_rotation=false,
     regularization=1e-2,
     huber_c_px=1.5,
     refine_poni=true,
@@ -1910,6 +1917,7 @@ pub fn estimate_distortion_multi_py(
     gap_height: usize,
     gap_width: usize,
     fit_z: bool,
+    fit_rotation: bool,
     regularization: f64,
     huber_c_px: f64,
     refine_poni: bool,
@@ -1955,6 +1963,7 @@ pub fn estimate_distortion_multi_py(
         gap_height,
         gap_width,
         fit_z,
+        fit_rotation,
         regularization,
     )?;
     let refine_mask = parse_distortion_mask(fix)?;
@@ -2057,6 +2066,7 @@ impl PyDistortionImageResult {
     gap_height=0,
     gap_width=0,
     fit_z=false,
+    fit_rotation=false,
     regularization=1e-2,
     huber_c_px=1.5,
     refine_poni=true,
@@ -2087,6 +2097,7 @@ pub fn estimate_distortion_image_py(
     gap_height: usize,
     gap_width: usize,
     fit_z: bool,
+    fit_rotation: bool,
     regularization: f64,
     huber_c_px: f64,
     refine_poni: bool,
@@ -2154,6 +2165,7 @@ pub fn estimate_distortion_image_py(
         gap_height,
         gap_width,
         fit_z,
+        fit_rotation,
         regularization,
     )?;
     let refine_mask = parse_distortion_mask(fix)?;
@@ -2211,6 +2223,7 @@ pub fn estimate_distortion_image_py(
     gap_height=0,
     gap_width=0,
     fit_z=false,
+    fit_rotation=false,
     regularization=1e-2,
     huber_c_px=1.5,
     refine_poni=true,
@@ -2238,6 +2251,7 @@ pub fn estimate_distortion_image_multi_py(
     gap_height: usize,
     gap_width: usize,
     fit_z: bool,
+    fit_rotation: bool,
     regularization: f64,
     huber_c_px: f64,
     refine_poni: bool,
@@ -2343,6 +2357,7 @@ pub fn estimate_distortion_image_multi_py(
         gap_height,
         gap_width,
         fit_z,
+        fit_rotation,
         regularization,
     )?;
     let refine_mask = parse_distortion_mask(fix)?;
