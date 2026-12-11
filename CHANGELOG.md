@@ -5,6 +5,23 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Per-module in-plane rotation fitting (`Δθ_z`)** in
+  `src/calibration/distortion.rs` and `src/python/calibration.rs`:
+  - Added `fit_rotation: bool` on `DistortionModel::PerModule` and
+    `rot_rad: f64` on `ModuleOffset` (API change to non-`#[non_exhaustive]`
+    types compared to `v0.20.5`), plus coupled global rigid-array rotation
+    gauge stabilization in `fit_per_module`.
+  - Updated `DistortionField::to_detector` and `displacement_px` to apply rigid
+    per-module rotations around each nominal module center.
+  - Added `fit_rotation: bool = False` keyword argument to Python
+    `estimate_distortion`, `estimate_distortion_multi`,
+    `estimate_distortion_image`, and `estimate_distortion_image_multi` and
+    `rot_rad` in `DistortionResult.module_offsets`.
+
 ## [0.20.5] - 2026-12-11
 
 ### Performance

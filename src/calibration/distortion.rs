@@ -24,8 +24,9 @@
 //!   B-spline displacement `(δd₁, δd₂)` matching [`crate::detector::spline::Spline`].
 //! - [`DistortionModel::BowZ`]: smooth out-of-plane detector bow `δz(d₁, d₂)`
 //!   (degree `2..=max_degree`, excluding constant/tilt) for large flat panels.
-//! - [`DistortionModel::PerModule`]: rigid `(Δd₁, Δd₂)` (and optional `Δz`)
-//!   offsets per tile for multi-module detectors (Pilatus, Eiger, Jungfrau).
+//! - [`DistortionModel::PerModule`]: rigid `(Δd₁, Δd₂)` (plus optional
+//!   in-plane rotation `Δθ_z` and out-of-plane `Δz`) per tile for multi-module
+//!   detectors (Pilatus, Eiger, Jungfrau).
 
 use std::fmt;
 use std::sync::Arc;
@@ -70,8 +71,9 @@ pub enum DistortionModel {
         /// Mild ridge regularization weight (default `1e-3`).
         smoothness: f64,
     },
-    /// Per-module rigid offsets `(Δd₁, Δd₂)` (and optional `Δz`) for tiled
-    /// multi-module detectors (Pilatus, Eiger, Jungfrau).
+    /// Per-module rigid offsets `(Δd₁, Δd₂)` (and optional in-plane rotation
+    /// `Δθ_z` and out-of-plane `Δz`) for tiled multi-module detectors
+    /// (Pilatus, Eiger, Jungfrau).
     PerModule {
         /// Height of each active module in pixels (slow/row axis).
         module_height: usize,
@@ -81,6 +83,11 @@ pub enum DistortionModel {
         gap_height: usize,
         /// Inter-module gap width in pixels (fast/col axis).
         gap_width: usize,
+        /// Also fit per-module in-plane rotation `Δθ_z` (radians) around each module's nominal
+        /// center (small-angle linearized fit; positive rotates `+d₁` toward `+d₂`, i.e. CCW on
+        /// screen; single-exposure global rotation is gauge-fixed, so multiple shifted beam-center
+        /// exposures are recommended when identifying a uniform array rotation).
+        fit_rotation: bool,
         /// Also fit per-module out-of-plane offset `Δz` in metres.
         fit_z: bool,
         /// Ridge regularization weight keeping poorly-constrained modules near 0
@@ -141,6 +148,9 @@ pub struct ModuleOffset {
     pub dd1_px: f64,
     /// Fitted fast/col shift `Δd₂` in pixels.
     pub dd2_px: f64,
+    /// Fitted in-plane rotation `Δθ_z` in radians around the module center (`0.0` when `fit_rotation == false`).
+    /// Positive values rotate `+d₁` (+row) toward `+d₂` (+col).
+    pub rot_rad: f64,
     /// Fitted out-of-plane shift `Δz` in metres (`0.0` when `fit_z == false`).
     pub dz_m: f64,
     /// Number of calibration control points that fell on this module.
@@ -220,8 +230,15 @@ impl DistortionField {
                     *n_mod_rows,
                     *n_mod_cols,
                 ) {
-                    let o = &offsets[m];
-                    (o.dd1_px, o.dd2_px)
+                    module_displacement_at_grid(
+                        &offsets[m],
+                        d1 + 0.5,
+                        d2 + 0.5,
+                        *module_height,
+                        *module_width,
+                        *gap_height,
+                        *gap_width,
+                    )
                 } else {
                     (0.0, 0.0)
                 }
@@ -434,7 +451,15 @@ impl DistortionField {
                 det.validate()?;
                 Ok(det)
             }
-            Self::PerModule { .. } => {
+            Self::PerModule {
+                module_height,
+                module_width,
+                gap_height,
+                gap_width,
+                n_mod_rows,
+                n_mod_cols,
+                offsets,
+            } => {
                 let corners: Vec<[[f64; 3]; 4]> = (0..dim1)
                     .into_par_iter()
                     .flat_map_iter(|r| {
@@ -443,9 +468,31 @@ impl DistortionField {
                         (0..dim2).map(move |c| {
                             let c0 = c as f64;
                             let c1 = c0 + 1.0;
-                            let (dd1, dd2) = self.displacement_px(r0 + 0.5, c0 + 0.5);
-                            let dz = self.dz_m(r0 + 0.5, c0 + 0.5);
+                            let mod_idx = module_index(
+                                r0 + 0.5,
+                                c0 + 0.5,
+                                *module_height,
+                                *module_width,
+                                *gap_height,
+                                *gap_width,
+                                *n_mod_rows,
+                                *n_mod_cols,
+                            );
+                            let dz = mod_idx.map(|m| offsets[m].dz_m).unwrap_or(0.0);
                             let make_corner = |rc: f64, cc: f64| -> [f64; 3] {
+                                let (dd1, dd2) = mod_idx
+                                    .map(|m| {
+                                        module_displacement_at_grid(
+                                            &offsets[m],
+                                            rc,
+                                            cc,
+                                            *module_height,
+                                            *module_width,
+                                            *gap_height,
+                                            *gap_width,
+                                        )
+                                    })
+                                    .unwrap_or((0.0, 0.0));
                                 if let Some(b) = base {
                                     let p = b.position([dim1, dim2], rc, cc);
                                     [p[0] + dz, p[1] + dd1 * pixel1, p[2] + dd2 * pixel2]
@@ -1413,6 +1460,7 @@ fn fit_from_obs(
             module_width,
             gap_height,
             gap_width,
+            fit_rotation,
             fit_z,
             regularization,
         } => fit_per_module(
@@ -1423,6 +1471,7 @@ fn fit_from_obs(
             *module_width,
             *gap_height,
             *gap_width,
+            *fit_rotation,
             *fit_z,
             *regularization,
             huber_c_px,
@@ -1936,6 +1985,32 @@ fn module_index(
     Some(mr * n_mod_cols + mc)
 }
 
+#[inline]
+fn module_displacement_at_grid(
+    off: &ModuleOffset,
+    grid_r: f64,
+    grid_c: f64,
+    module_height: usize,
+    module_width: usize,
+    gap_height: usize,
+    gap_width: usize,
+) -> (f64, f64) {
+    if off.rot_rad == 0.0 {
+        return (off.dd1_px, off.dd2_px);
+    }
+    let pitch_r = (module_height + gap_height) as f64;
+    let pitch_c = (module_width + gap_width) as f64;
+    let cr = (off.row_index as f64) * pitch_r + 0.5 * (module_height as f64);
+    let cc = (off.col_index as f64) * pitch_c + 0.5 * (module_width as f64);
+    let dr = grid_r - cr;
+    let dc = grid_c - cc;
+    let (sin_t, cos_t) = off.rot_rad.sin_cos();
+    (
+        off.dd1_px + (cos_t - 1.0) * dr - sin_t * dc,
+        off.dd2_px + sin_t * dr + (cos_t - 1.0) * dc,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit_per_module(
     obs: &[ObsPoint],
@@ -1945,6 +2020,7 @@ fn fit_per_module(
     module_width: usize,
     gap_height: usize,
     gap_width: usize,
+    fit_rotation: bool,
     fit_z: bool,
     regularization: f64,
     huber_c_px: f64,
@@ -1959,9 +2035,12 @@ fn fit_per_module(
     let n_mod_rows = (dim1 + gap_height).div_ceil(pitch_r).max(1);
     let n_mod_cols = (dim2 + gap_width).div_ceil(pitch_c).max(1);
     let n_mods = n_mod_rows * n_mod_cols;
-    let stride = if fit_z { 3 } else { 2 };
+    let rot_offset = 2usize;
+    let z_offset = 2 + usize::from(fit_rotation);
+    let stride = 2 + usize::from(fit_rotation) + usize::from(fit_z);
     let total_n = n_mods * stride;
     const Z_SCALE: f64 = 1e-3;
+    let rot_scale = 0.5 * (module_height as f64).hypot(module_width as f64).max(1.0);
 
     let mut counts = vec![0usize; n_mods];
     let mut sparse_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(obs.len());
@@ -1982,8 +2061,17 @@ fn fit_per_module(
             let mut entries = Vec::with_capacity(stride);
             entries.push((base, o.u1));
             entries.push((base + 1, o.u2));
+            if fit_rotation {
+                let mr = m / n_mod_cols;
+                let mc = m % n_mod_cols;
+                let cr = (mr * pitch_r) as f64 + 0.5 * (module_height as f64);
+                let cc = (mc * pitch_c) as f64 + 0.5 * (module_width as f64);
+                let dr = (o.d1 + 0.5) - cr;
+                let dc = (o.d2 + 0.5) - cc;
+                entries.push((base + rot_offset, (-o.u1 * dc + o.u2 * dr) / rot_scale));
+            }
             if fit_z {
-                entries.push((base + 2, o.uz * Z_SCALE));
+                entries.push((base + z_offset, o.uz * Z_SCALE));
             }
             sparse_rows.push(entries);
             rhs.push(o.rhs_px);
@@ -1995,9 +2083,14 @@ fn fit_per_module(
         ));
     }
 
-    // Diagonal ridge + weak zero-mean gauge penalty restricted to populated
-    // modules (so empty corner modules stay at exactly 0 instead of being
-    // pushed to −Σ_others).
+    // Diagonal ridge + weak zero-mean gauge penalty on translation components
+    // (dd1, dd2, and dz if enabled), restricted to populated modules so empty
+    // modules stay at 0. Do not zero-mean penalize rot_rad alone (all modules
+    // could share a twist relative to their own centers); instead, when fitting
+    // rotation across 2+ populated modules, penalize the coupled rigid array
+    // rotation mode around the array centroid (dd1 = -dc·α, dd2 = +dr·α,
+    // rot = +R·α), which is unobservable from powder rings / absorbed into
+    // per-exposure PONI shifts.
     let reg = regularization.max(1e-6);
     let mut penalty = vec![0.0_f64; total_n * total_n];
     for i in 0..total_n {
@@ -2006,10 +2099,64 @@ fn fit_per_module(
     let populated: Vec<usize> = (0..n_mods).filter(|&m| counts[m] > 0).collect();
     if populated.len() > 1 {
         let gauge_w = 1.0 / (populated.len() as f64);
-        for comp in 0..stride {
+        let mut gauge_comps = Vec::with_capacity(3);
+        gauge_comps.push(0);
+        gauge_comps.push(1);
+        if fit_z {
+            gauge_comps.push(z_offset);
+        }
+        for comp in gauge_comps {
             for &m1 in &populated {
                 for &m2 in &populated {
                     penalty[(m1 * stride + comp) * total_n + (m2 * stride + comp)] += gauge_w;
+                }
+            }
+        }
+        if fit_rotation {
+            let mut cr_mean = 0.0_f64;
+            let mut cc_mean = 0.0_f64;
+            let mod_centers: Vec<(usize, f64, f64)> = populated
+                .iter()
+                .map(|&m| {
+                    let mr = m / n_mod_cols;
+                    let mc = m % n_mod_cols;
+                    let cr = (mr * pitch_r) as f64 + 0.5 * (module_height as f64);
+                    let cc = (mc * pitch_c) as f64 + 0.5 * (module_width as f64);
+                    cr_mean += cr;
+                    cc_mean += cc;
+                    (m, cr, cc)
+                })
+                .collect();
+            let inv_p = 1.0 / (populated.len() as f64);
+            cr_mean *= inv_p;
+            cc_mean *= inv_p;
+
+            let mut rot_mode = vec![0.0_f64; total_n];
+            let mut norm2 = 0.0_f64;
+            for &(m, cr, cc) in &mod_centers {
+                let base = m * stride;
+                let dr = cr - cr_mean;
+                let dc = cc - cc_mean;
+                rot_mode[base] = -dc;
+                rot_mode[base + 1] = dr;
+                rot_mode[base + rot_offset] = rot_scale;
+                norm2 += dc * dc + dr * dr + rot_scale * rot_scale;
+            }
+            if norm2 > 1e-24 {
+                let inv_norm2 = 1.0 / norm2;
+                for &(m1, _, _) in &mod_centers {
+                    let b1 = m1 * stride;
+                    for c1 in [0, 1, rot_offset] {
+                        let i = b1 + c1;
+                        let wi = rot_mode[i] * inv_norm2;
+                        for &(m2, _, _) in &mod_centers {
+                            let b2 = m2 * stride;
+                            for c2 in [0, 1, rot_offset] {
+                                let j = b2 + c2;
+                                penalty[i * total_n + j] += wi * rot_mode[j];
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2027,8 +2174,13 @@ fn fit_per_module(
                 col_index: mc,
                 dd1_px: if has_pts { coeffs[base] } else { 0.0 },
                 dd2_px: if has_pts { coeffs[base + 1] } else { 0.0 },
+                rot_rad: if has_pts && fit_rotation {
+                    coeffs[base + rot_offset] / rot_scale
+                } else {
+                    0.0
+                },
                 dz_m: if has_pts && fit_z {
-                    coeffs[base + 2] * Z_SCALE
+                    coeffs[base + z_offset] * Z_SCALE
                 } else {
                     0.0
                 },
@@ -2475,6 +2627,7 @@ mod tests {
                     module_width: mod_w,
                     gap_height: gap_h,
                     gap_width: gap_w,
+                    fit_rotation: false,
                     fit_z: false,
                     regularization: 1e-4,
                 },
@@ -2499,6 +2652,142 @@ mod tests {
                 off.dd1_px,
                 off.dd2_px,
                 true_shifts[m]
+            );
+        }
+    }
+
+    #[test]
+    fn per_module_recovers_tile_shifts_rotations_and_z_from_shifted_beam_centers() {
+        let cal = Calibrant::from_d_file("test_data/calibrants/CeO2.D").expect("load CeO2");
+        let base_poni = make_test_poni();
+        let dim1 = 1024usize;
+        let dim2 = 1024usize;
+        let mod_h = 500usize;
+        let mod_w = 500usize;
+        let gap_h = 24usize;
+        let gap_w = 24usize;
+        let true_offsets = [
+            ModuleOffset {
+                row_index: 0,
+                col_index: 0,
+                dd1_px: 1.4,
+                dd2_px: -1.1,
+                rot_rad: 0.25_f64.to_radians(),
+                dz_m: -0.25e-3,
+                n_points: 0,
+            },
+            ModuleOffset {
+                row_index: 0,
+                col_index: 1,
+                dd1_px: -1.4,
+                dd2_px: 0.9,
+                rot_rad: -0.22_f64.to_radians(),
+                dz_m: 0.25e-3,
+                n_points: 0,
+            },
+            ModuleOffset {
+                row_index: 1,
+                col_index: 0,
+                dd1_px: 0.8,
+                dd2_px: 1.5,
+                rot_rad: -0.18_f64.to_radians(),
+                dz_m: 0.20e-3,
+                n_points: 0,
+            },
+            ModuleOffset {
+                row_index: 1,
+                col_index: 1,
+                dd1_px: -0.8,
+                dd2_px: -1.3,
+                rot_rad: 0.20_f64.to_radians(),
+                dz_m: -0.20e-3,
+                n_points: 0,
+            },
+        ];
+
+        let distort = |d1: f64, d2: f64| -> (f64, f64, f64) {
+            if let Some(m) = module_index(d1, d2, mod_h, mod_w, gap_h, gap_w, 2, 2) {
+                let (dd1, dd2) = module_displacement_at_grid(
+                    &true_offsets[m],
+                    d1 + 0.5,
+                    d2 + 0.5,
+                    mod_h,
+                    mod_w,
+                    gap_h,
+                    gap_w,
+                );
+                (dd1, dd2, true_offsets[m].dz_m)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        };
+
+        // Four shifted beam-center exposures at the same detector distance.
+        let ponis: Vec<Poni> = [(0.0, 0.0), (0.025, -0.025), (-0.025, 0.025), (0.025, 0.025)]
+            .into_iter()
+            .map(|(dp1, dp2)| Poni {
+                poni1: base_poni.poni1 + dp1,
+                poni2: base_poni.poni2 + dp2,
+                ..base_poni.clone()
+            })
+            .collect();
+        let pts: Vec<CalibrationPoints> = ponis
+            .iter()
+            .map(|p| sample_ring_points_with_distortion(p, &cal, dim1, dim2, distort))
+            .collect();
+        let obs: Vec<DistortionObservation<'_>> = pts
+            .iter()
+            .zip(&ponis)
+            .map(|(points, poni)| DistortionObservation {
+                points,
+                poni,
+                calibrant: &cal,
+            })
+            .collect();
+
+        let res = estimate_distortion_multi(
+            &obs,
+            dim1,
+            dim2,
+            &DistortionOptions {
+                model: DistortionModel::PerModule {
+                    module_height: mod_h,
+                    module_width: mod_w,
+                    gap_height: gap_h,
+                    gap_width: gap_w,
+                    fit_rotation: true,
+                    fit_z: true,
+                    regularization: 1e-4,
+                },
+                refine_poni: false,
+                ..Default::default()
+            },
+        )
+        .expect("PerModule rotation + z fit");
+
+        assert!(res.significant);
+        assert!(
+            res.rms_after_px < 0.04,
+            "PerModule rotation+z after RMS={:.4} px",
+            res.rms_after_px
+        );
+        assert_eq!(res.module_offsets.len(), 4);
+        for (m, off) in res.module_offsets.iter().enumerate() {
+            let exp = &true_offsets[m];
+            assert!(
+                (off.dd1_px - exp.dd1_px).abs() < 0.12
+                    && (off.dd2_px - exp.dd2_px).abs() < 0.12
+                    && (off.rot_rad - exp.rot_rad).abs() < 4e-4
+                    && (off.dz_m - exp.dz_m).abs() < 6e-5,
+                "module {m} mismatch: got (dd1={:.3}, dd2={:.3}, rot={:.4} deg, dz={:.3} mm), expected (dd1={:.3}, dd2={:.3}, rot={:.4} deg, dz={:.3} mm)",
+                off.dd1_px,
+                off.dd2_px,
+                off.rot_rad.to_degrees(),
+                off.dz_m * 1e3,
+                exp.dd1_px,
+                exp.dd2_px,
+                exp.rot_rad.to_degrees(),
+                exp.dz_m * 1e3
             );
         }
     }
@@ -3014,6 +3303,260 @@ mod tests {
             assert!(
                 net_rot_px < 0.05 && mean_curl_px < 0.15,
                 "LaB6_40keV_MarCCD drifted into rigid rotation / curl swirl: net_rot={net_rot_px:.4} px, |mean_curl|*R={mean_curl_px:.4} px (max|δ|={max_disp:.3} px)"
+            );
+        }
+    }
+
+    #[test]
+    fn per_module_fit_rotation_without_z_and_to_detector_roundtrip() {
+        let cal = Calibrant::from_d_file("test_data/calibrants/CeO2.D").expect("load CeO2");
+        let base_poni = make_test_poni();
+        let dim1 = 1024usize;
+        let dim2 = 1024usize;
+        let mod_h = 500usize;
+        let mod_w = 500usize;
+        let gap_h = 24usize;
+        let gap_w = 24usize;
+        let true_offsets = [
+            ModuleOffset {
+                row_index: 0,
+                col_index: 0,
+                dd1_px: 1.0,
+                dd2_px: -0.9,
+                rot_rad: 0.22_f64.to_radians(),
+                dz_m: 0.0,
+                n_points: 0,
+            },
+            ModuleOffset {
+                row_index: 0,
+                col_index: 1,
+                dd1_px: -1.0,
+                dd2_px: 0.9,
+                rot_rad: -0.22_f64.to_radians(),
+                dz_m: 0.0,
+                n_points: 0,
+            },
+            ModuleOffset {
+                row_index: 1,
+                col_index: 0,
+                dd1_px: 0.6,
+                dd2_px: 1.1,
+                rot_rad: -0.18_f64.to_radians(),
+                dz_m: 0.0,
+                n_points: 0,
+            },
+            ModuleOffset {
+                row_index: 1,
+                col_index: 1,
+                dd1_px: -0.6,
+                dd2_px: -1.1,
+                rot_rad: 0.18_f64.to_radians(),
+                dz_m: 0.0,
+                n_points: 0,
+            },
+        ];
+
+        let distort = |d1: f64, d2: f64| -> (f64, f64, f64) {
+            if let Some(m) = module_index(d1, d2, mod_h, mod_w, gap_h, gap_w, 2, 2) {
+                let (dd1, dd2) = module_displacement_at_grid(
+                    &true_offsets[m],
+                    d1 + 0.5,
+                    d2 + 0.5,
+                    mod_h,
+                    mod_w,
+                    gap_h,
+                    gap_w,
+                );
+                (dd1, dd2, 0.0)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        };
+
+        let ponis: Vec<Poni> = [(0.0, 0.0), (0.025, -0.025), (-0.025, 0.025)]
+            .into_iter()
+            .map(|(dp1, dp2)| Poni {
+                poni1: base_poni.poni1 + dp1,
+                poni2: base_poni.poni2 + dp2,
+                ..base_poni.clone()
+            })
+            .collect();
+        let pts: Vec<CalibrationPoints> = ponis
+            .iter()
+            .map(|p| sample_ring_points_with_distortion(p, &cal, dim1, dim2, distort))
+            .collect();
+        let obs: Vec<DistortionObservation<'_>> = pts
+            .iter()
+            .zip(&ponis)
+            .map(|(points, poni)| DistortionObservation {
+                points,
+                poni,
+                calibrant: &cal,
+            })
+            .collect();
+
+        let res = estimate_distortion_multi(
+            &obs,
+            dim1,
+            dim2,
+            &DistortionOptions {
+                model: DistortionModel::PerModule {
+                    module_height: mod_h,
+                    module_width: mod_w,
+                    gap_height: gap_h,
+                    gap_width: gap_w,
+                    fit_rotation: true,
+                    fit_z: false,
+                    regularization: 1e-4,
+                },
+                refine_poni: true,
+                ..Default::default()
+            },
+        )
+        .expect("PerModule rotation without z");
+
+        assert!(res.significant);
+        assert!(res.rms_after_px < 0.03, "rms_after={:.4}", res.rms_after_px);
+        for (m, off) in res.module_offsets.iter().enumerate() {
+            assert_eq!(off.dz_m, 0.0);
+            let exp = &true_offsets[m];
+            assert!(
+                (off.rot_rad - exp.rot_rad).abs() < 3e-4
+                    && (off.dd1_px - exp.dd1_px).abs() < 0.1
+                    && (off.dd2_px - exp.dd2_px).abs() < 0.1,
+                "module {m} mismatch: got ({:.3}, {:.3}, {:.4}°), expected ({:.3}, {:.3}, {:.4}°)",
+                off.dd1_px,
+                off.dd2_px,
+                off.rot_rad.to_degrees(),
+                exp.dd1_px,
+                exp.dd2_px,
+                exp.rot_rad.to_degrees()
+            );
+        }
+
+        // Verify to_detector pixel centers match displacement_px identically for active pixels.
+        let det = res
+            .field
+            .to_detector(dim1, dim2, base_poni.pixel1, base_poni.pixel2, None)
+            .expect("to_detector");
+        for &(r, c) in &[(100usize, 120usize), (420, 410), (700, 200), (800, 820)] {
+            let [p0, p1, p2] = det.position([dim1, dim2], r as f64 + 0.5, c as f64 + 0.5);
+            let (dd1, dd2) = res.field.displacement_px(r as f64, c as f64);
+            let exp1 = (r as f64 + 0.5 + dd1) * base_poni.pixel1;
+            let exp2 = (c as f64 + 0.5 + dd2) * base_poni.pixel2;
+            assert!(
+                p0.abs() < 1e-12 && (p1 - exp1).abs() < 1e-11 && (p2 - exp2).abs() < 1e-11,
+                "to_detector mismatch at ({r}, {c}): got ({p0:.3e}, {p1:.9}, {p2:.9}), expected (0, {exp1:.9}, {exp2:.9})"
+            );
+        }
+
+        // Regression: rotation-free shifts fitted with fit_rotation=true keep rot_rad near 0.
+        let pts_no_rot: Vec<CalibrationPoints> = ponis
+            .iter()
+            .map(|p| {
+                sample_ring_points_with_distortion(p, &cal, dim1, dim2, |d1, d2| {
+                    if let Some(m) = module_index(d1, d2, mod_h, mod_w, gap_h, gap_w, 2, 2) {
+                        (true_offsets[m].dd1_px, true_offsets[m].dd2_px, 0.0)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                })
+            })
+            .collect();
+        let obs_no_rot: Vec<DistortionObservation<'_>> = pts_no_rot
+            .iter()
+            .zip(&ponis)
+            .map(|(points, poni)| DistortionObservation {
+                points,
+                poni,
+                calibrant: &cal,
+            })
+            .collect();
+        let res_no_rot = estimate_distortion_multi(
+            &obs_no_rot,
+            dim1,
+            dim2,
+            &DistortionOptions {
+                model: DistortionModel::PerModule {
+                    module_height: mod_h,
+                    module_width: mod_w,
+                    gap_height: gap_h,
+                    gap_width: gap_w,
+                    fit_rotation: true,
+                    fit_z: false,
+                    regularization: 1e-4,
+                },
+                refine_poni: false,
+                ..Default::default()
+            },
+        )
+        .expect("PerModule zero rotation regression");
+        for off in &res_no_rot.module_offsets {
+            assert!(
+                off.rot_rad.abs() < 2e-4,
+                "spurious rotation {:.5} deg on rotation-free tiles",
+                off.rot_rad.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn per_module_single_exposure_rotation_gauge_stays_bounded() {
+        let cal = Calibrant::from_d_file("test_data/calibrants/CeO2.D").expect("load CeO2");
+        let mut poni = make_test_poni();
+        // Perpendicular geometry: a global rigid in-plane detector rotation is completely
+        // unobservable from concentric powder rings on a single exposure.
+        poni.rot1 = 0.0;
+        poni.rot2 = 0.0;
+        let dim1 = 1024usize;
+        let dim2 = 1024usize;
+        let mod_h = 500usize;
+        let mod_w = 500usize;
+        let gap_h = 24usize;
+        let gap_w = 24usize;
+        let alpha = 0.25_f64.to_radians();
+        let distort = |d1: f64, d2: f64| -> (f64, f64, f64) {
+            let dr = (d1 + 0.5) - 512.0;
+            let dc = (d2 + 0.5) - 512.0;
+            let (s, c) = alpha.sin_cos();
+            ((c - 1.0) * dr - s * dc, s * dr + (c - 1.0) * dc, 0.0)
+        };
+        let pts = sample_ring_points_with_distortion(&poni, &cal, dim1, dim2, distort);
+        let res = estimate_distortion(
+            &pts,
+            dim1,
+            dim2,
+            &poni,
+            &cal,
+            &DistortionOptions {
+                model: DistortionModel::PerModule {
+                    module_height: mod_h,
+                    module_width: mod_w,
+                    gap_height: gap_h,
+                    gap_width: gap_w,
+                    fit_rotation: true,
+                    fit_z: false,
+                    regularization: 1e-2,
+                },
+                refine_poni: true,
+                ..Default::default()
+            },
+        )
+        .expect("single exposure global rotation gauge");
+        // The rigid-array rotation gauge must suppress unobservable global swirl instead of
+        // attributing it to spurious module rotations or shifts.
+        assert!(
+            !res.significant,
+            "global array rotation unexpectedly significant: rms {:.4} -> {:.4}, cv {:.4}",
+            res.rms_before_px, res.rms_after_px, res.cv_rms_px
+        );
+        for off in &res.module_offsets {
+            assert!(
+                off.rot_rad.abs() < 5e-4,
+                "unobservable global array rotation leaked into module ({}, {}): {:.4} deg",
+                off.row_index,
+                off.col_index,
+                off.rot_rad.to_degrees()
             );
         }
     }

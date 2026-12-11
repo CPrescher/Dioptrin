@@ -2477,7 +2477,9 @@ class DistortionResult:
     @property
     def point_residuals_after_px(self) -> list[float]: ...
     @property
-    def module_offsets(self) -> list[dict[str, Any]]: ...
+    def module_offsets(self) -> list[dict[str, Any]]:
+        """Per-module offsets (`row_index`, `col_index`, `dd1_px`, `dd2_px`, `rot_rad`, `dz_m`, `n_points`)."""
+        ...
     def displacement_px(self, d1: float, d2: float) -> Tuple[float, float]: ...
     def dz_m(self, d1: float, d2: float) -> float: ...
     def to_fit2d_spline(self) -> str: ...
@@ -2501,6 +2503,7 @@ def estimate_distortion(
     gap_height: int = 0,
     gap_width: int = 0,
     fit_z: bool = False,
+    fit_rotation: bool = False,
     regularization: float = 1e-2,
     huber_c_px: float = 1.5,
     refine_poni: bool = True,
@@ -2528,6 +2531,7 @@ def estimate_distortion_multi(
     gap_height: int = 0,
     gap_width: int = 0,
     fit_z: bool = False,
+    fit_rotation: bool = False,
     regularization: float = 1e-2,
     huber_c_px: float = 1.5,
     refine_poni: bool = True,
@@ -2573,6 +2577,7 @@ def estimate_distortion_image(
     gap_height: int = 0,
     gap_width: int = 0,
     fit_z: bool = False,
+    fit_rotation: bool = False,
     regularization: float = 1e-2,
     huber_c_px: float = 1.5,
     refine_poni: bool = True,
@@ -2615,6 +2620,7 @@ def estimate_distortion_image_multi(
     gap_height: int = 0,
     gap_width: int = 0,
     fit_z: bool = False,
+    fit_rotation: bool = False,
     regularization: float = 1e-2,
     huber_c_px: float = 1.5,
     refine_poni: bool = True,
