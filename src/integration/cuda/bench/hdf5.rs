@@ -98,7 +98,8 @@ fn cpu_batch_hdf5(
                         .collect()
                 });
                 for (_, intensity, sigma) in patterns {
-                    output.extend(intensity.into_iter().zip(sigma).flat_map(|(i, s)| [i, s]));
+                    output.extend(intensity);
+                    output.extend(sigma);
                 }
                 integrate_ms += elapsed_ms(start);
                 let _ = free_tx.send(buffer);

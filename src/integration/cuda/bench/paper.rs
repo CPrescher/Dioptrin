@@ -224,10 +224,15 @@ fn paper_native_cuda() -> Result<()> {
                 integrator.integrate1d_from_slice(&wide, rows, columns, case.bins as usize);
             (radial, intensity, Vec::new())
         };
-        for (bin, row) in actual.chunks_exact(stride).enumerate() {
-            for (&value, reference) in row
-                .iter()
-                .zip([intensity[bin]].into_iter().chain(sigma.get(bin).copied()))
+        let (actual_i, actual_e) = if case.errors {
+            actual.split_at(case.bins as usize)
+        } else {
+            (actual, &[][..])
+        };
+        for bin in 0..case.bins as usize {
+            for (value, reference) in [(actual_i[bin], intensity[bin])]
+                .into_iter()
+                .chain(case.errors.then(|| (actual_e[bin], sigma[bin])))
             {
                 assert!(
                     value.is_finite()
@@ -242,10 +247,20 @@ fn paper_native_cuda() -> Result<()> {
     }
     let view = integrator.for_shape(rows, columns);
     let lut = view.ensure_lut1d(integrator.one_d_key(case.bins as usize));
-    let gpu_patterns: Vec<_> = checked.chunks_exact(pattern).map(|frame| json!({
-        "radial": lut.bins(), "intensity": frame.iter().step_by(stride).copied().collect::<Vec<_>>(),
-        "sigma": if case.errors { frame[1..].iter().step_by(stride).copied().collect::<Vec<_>>() } else { Vec::new() },
-    })).collect();
+    let gpu_patterns: Vec<_> = checked
+        .chunks_exact(pattern)
+        .map(|frame| {
+            let (frame_i, frame_e) = if case.errors {
+                frame.split_at(case.bins as usize)
+            } else {
+                (frame, &[][..])
+            };
+            json!({
+                "radial": lut.bins(), "intensity": frame_i,
+                "sigma": frame_e,
+            })
+        })
+        .collect();
     let row =
         json!({"gpu_patterns": gpu_patterns, "cpu_patterns": cpu_patterns, "records": records});
     serde_json::to_writer(BufWriter::new(File::create(case.result)?), &row)?;

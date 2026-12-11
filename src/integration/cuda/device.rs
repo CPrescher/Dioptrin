@@ -43,6 +43,8 @@ const FRAMES_PER_LAUNCH: u32 = 256;
 const PARALLEL_STAGE_THRESHOLD: usize = 65_536;
 /// Target pinned staging size per pipeline slot (192 MiB: holds 4 Eiger 9M f32 frames).
 const PINNED_SLOT_BYTES: usize = 192 << 20;
+/// Maximum average entries per bin that prefer `Layout::Thread` (1 thread/bin, ideal for sparse 2D).
+const THREAD_MAX_ENTRIES_PER_BIN: usize = 4;
 /// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for 2D).
 const SUBWARP_MAX_ENTRIES_PER_BIN: usize = 256;
 /// Maximum average entries per bin that still prefer `Layout::Warp` over `Layout::Block`.
@@ -100,17 +102,19 @@ pub(super) enum Layout {
     Block,
     Warp,
     SubWarp,
+    Thread,
 }
 
 impl Layout {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 2] = [Self::Block, Self::Warp];
+    pub(super) const ALL: [Self; 4] = [Self::Block, Self::Warp, Self::SubWarp, Self::Thread];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Block => "block",
             Self::Warp => "warp",
             Self::SubWarp => "subwarp",
+            Self::Thread => "thread",
         }
     }
 
@@ -119,6 +123,7 @@ impl Layout {
             Self::Block => 1,
             Self::Warp => 4,
             Self::SubWarp => 16,
+            Self::Thread => 128,
         }
     }
 }
@@ -1102,7 +1107,7 @@ struct SlotScratch {
     narrow: Option<CudaSlice<f32>>,
     /// `f64` device frames (used only by `CudaPrecision::F64` with `f64` input).
     wide: Option<CudaSlice<f64>>,
-    /// Interleaved device results, sized for `[I, σ]` per bin.
+    /// Planar device results, sized for `[I..., σ...]` per frame.
     output: Option<CudaSlice<f64>>,
     /// Compressed Bitshuffle+LZ4 payloads and block descriptors on device.
     comp_dev: Option<CudaSlice<u8>>,
@@ -1119,7 +1124,7 @@ struct SlotScratch {
     pinned_comp: Option<PinnedHostSlice<u8>>,
     pinned_descs: Option<PinnedHostSlice<u32>>,
     pinned_err: Option<PinnedHostSlice<u32>>,
-    /// Pinned host staging for interleaved `[I, σ]` downloads.
+    /// Pinned host staging for per-frame planar `[I..., σ...]` downloads.
     pinned_out: Option<PinnedHostSlice<f64>>,
 }
 
@@ -1598,13 +1603,8 @@ impl Engine {
             let slot = p_first + idx;
             debug_assert!(slot < p_end);
             if errors {
-                let mut intensity = Vec::with_capacity(bins);
-                let mut err = Vec::with_capacity(bins);
-                for &[i, e] in frame.as_chunks::<2>().0 {
-                    intensity.push(i);
-                    err.push(e);
-                }
-                out[slot] = Some((intensity, Some(err)));
+                let (intensity, err) = frame.split_at(bins);
+                out[slot] = Some((intensity.to_vec(), Some(err.to_vec())));
             } else {
                 out[slot] = Some((frame.to_vec(), None));
             }
@@ -1622,13 +1622,14 @@ impl Engine {
         let dst_i = &mut out_intensity[p_first * bins..p_end * bins];
         if let Some(err_buf) = out_errors.as_deref_mut() {
             let dst_e = &mut err_buf[p_first * bins..p_end * bins];
-            for ((oi, oe), &[i, e]) in dst_i
-                .iter_mut()
-                .zip(dst_e.iter_mut())
-                .zip(src.as_chunks::<2>().0)
+            for ((oi, oe), frame) in dst_i
+                .chunks_exact_mut(bins)
+                .zip(dst_e.chunks_exact_mut(bins))
+                .zip(src.chunks_exact(bins * 2))
             {
-                *oi = i;
-                *oe = e;
+                let (si, se) = frame.split_at(bins);
+                oi.copy_from_slice(si);
+                oe.copy_from_slice(se);
             }
         } else {
             dst_i.copy_from_slice(src);
@@ -2353,6 +2354,10 @@ fn build_engine(
     let streams = [Arc::clone(&cuda.stream), stream1];
     let precision = options.precision();
     let layout = if allow_subwarp
+        && table.entries as usize <= bins.saturating_mul(THREAD_MAX_ENTRIES_PER_BIN)
+    {
+        Layout::Thread
+    } else if allow_subwarp
         && table.entries as usize <= bins.saturating_mul(SUBWARP_MAX_ENTRIES_PER_BIN)
     {
         Layout::SubWarp

@@ -1264,7 +1264,12 @@ mod device {
                             for (frame, (signal, sigma, scale)) in
                                 output.chunks_exact(bins as usize * stride).zip(&expected)
                             {
-                                for (bin, row) in frame.chunks_exact(stride).enumerate() {
+                                let (actual_i, actual_e) = if errors {
+                                    frame.split_at(bins as usize)
+                                } else {
+                                    (frame, &[][..])
+                                };
+                                for bin in 0..bins as usize {
                                     // Tolerance scaled to the bin's magnitude
                                     // (see `tolerance`); sigma is its own.
                                     let check = |value: f64, reference: f64, scale: f64| {
@@ -1273,9 +1278,9 @@ mod device {
                                             "{method:?} {layout:?} {mode:?} bin {bin}: {value} vs {reference}"
                                         );
                                     };
-                                    check(row[0], signal[bin], scale[bin]);
+                                    check(actual_i[bin], signal[bin], scale[bin]);
                                     if errors {
-                                        check(row[1], sigma[bin], sigma[bin]);
+                                        check(actual_e[bin], sigma[bin], sigma[bin]);
                                     }
                                 }
                             }
@@ -1287,7 +1292,12 @@ mod device {
                             .chunks_exact(bins as usize * stride)
                             .zip(&wide_expected)
                         {
-                            for (bin, row) in frame.chunks_exact(stride).enumerate() {
+                            let (actual_i, actual_e) = if errors {
+                                frame.split_at(bins as usize)
+                            } else {
+                                (frame, &[][..])
+                            };
+                            for bin in 0..bins as usize {
                                 let check = |value: f64, reference: f64| {
                                     assert!(
                                         (value - reference).abs()
@@ -1295,9 +1305,9 @@ mod device {
                                         "{method:?} {layout:?} full f64 bin {bin}: {value} vs {reference}"
                                     );
                                 };
-                                check(row[0], signal[bin]);
+                                check(actual_i[bin], signal[bin]);
                                 if errors {
-                                    check(row[1], sigma[bin]);
+                                    check(actual_e[bin], sigma[bin]);
                                 }
                             }
                         }
@@ -1402,6 +1412,255 @@ mod device {
     }
 
     #[test]
+    fn frame_count_edges_sparse_2d_thread_and_planar_into_match_cpu() -> TestResult {
+        if !device_available() {
+            return Ok(());
+        }
+        let shape = (32, 48);
+        let pixels = shape.0 * shape.1;
+        let (n_rad, n_az) = (40, 30);
+        let bins = n_rad * n_az;
+        let cpu = integrator(shape, IntegrationMethod::Counting)
+            .with_radial_unit(RadialUnit::TthDeg)
+            .with_polarization_factor(0.7)
+            .with_fast_math(false);
+
+        // 1536 pixels across 1200 bins averages <= 4 entries/bin, selecting Layout::Thread.
+        let plan_comp = cpu.prepare_cuda2d(
+            shape,
+            n_rad,
+            n_az,
+            None,
+            &options(CudaPrecision::F32Compensated),
+        )?;
+        assert!(plan_comp.table_entries() <= bins * 4);
+
+        let max_frames = 17usize;
+        let u16_stack: Vec<u16> = (0..pixels * max_frames)
+            .map(|i| ((i * 271 + (i / pixels) * 19) % 4096) as u16)
+            .collect();
+        let u32_stack: Vec<u32> = u16_stack.iter().map(|&x| u32::from(x) + 70_000).collect();
+        let i32_stack: Vec<i32> = u16_stack.iter().map(|&x| i32::from(x) - 1024).collect();
+        let f32_stack: Vec<f32> = i32_stack.iter().map(|&x| x as f32 + 0.25).collect();
+        let f64_stack: Vec<f64> = (0..pixels * max_frames)
+            .map(|i| ((i * 271 + (i / pixels) * 19) % 293) as f64 / 7.0 - 14.3)
+            .collect();
+
+        // Check all frame-count boundary cases (1..=17) on both stack and into APIs.
+        for count in [1usize, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17] {
+            for errors in [false, true] {
+                let res = plan_comp.integrate_stack(&u16_stack[..count * pixels], errors)?;
+                assert_eq!(res.len(), count);
+                let mut out_i = vec![0.0; count * bins];
+                let mut out_e = vec![0.0; count * bins];
+                plan_comp.integrate_stack_into(
+                    &u16_stack[..count * pixels],
+                    &mut out_i,
+                    errors.then_some(out_e.as_mut_slice()),
+                )?;
+                for f in 0..count {
+                    assert_eq!(res[f].intensity, &out_i[f * bins..(f + 1) * bins]);
+                    if errors {
+                        assert_eq!(
+                            res[f].errors.as_deref().unwrap(),
+                            &out_e[f * bins..(f + 1) * bins]
+                        );
+                    }
+                    let frame_f64: Vec<f64> = u16_stack[f * pixels..(f + 1) * pixels]
+                        .iter()
+                        .map(|&x| f64::from(x))
+                        .collect();
+                    let (want_i, want_e) = cpu.integrate2d_with_errors_from_slice(
+                        &frame_f64, shape.0, shape.1, n_rad, n_az,
+                    );
+                    let scale: Vec<f64> = want_i.iter().map(|x| x.abs().max(1.0)).collect();
+                    let what = format!("2d thread count={count} frame={f} err={errors}");
+                    assert_close(
+                        &res[f].intensity,
+                        &want_i,
+                        &scale,
+                        CudaPrecision::F32Compensated,
+                        &what,
+                    );
+                    if errors {
+                        assert_close(
+                            res[f].errors.as_deref().unwrap(),
+                            &want_e,
+                            &want_e,
+                            CudaPrecision::F32Compensated,
+                            &what,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Check all 5 pixel dtypes and all 3 precisions on a non-multiple-of-4 frame count (9) via frames_into,
+        // plus multi-tile chunking (max_batch_frames = 3) to exercise p_first > 0 in drain_into_slices.
+        let count = 9usize;
+        for precision in PRECISIONS {
+            let plan = cpu.prepare_cuda2d(shape, n_rad, n_az, None, &options(precision))?;
+            let chunked = cpu.prepare_cuda2d(
+                shape,
+                n_rad,
+                n_az,
+                None,
+                &options(precision).with_max_batch_bytes(frame_bytes(precision, pixels, bins) * 3),
+            )?;
+            assert_eq!(chunked.max_batch_frames(), 3);
+            for errors in [false, true] {
+                let mut ref_f32_i = vec![0.0; count * bins];
+                let mut ref_f32_e = vec![0.0; count * bins];
+                let mut ref_f64_i = vec![0.0; count * bins];
+                let mut ref_f64_e = vec![0.0; count * bins];
+                for f in 0..count {
+                    let s32: Vec<f64> = f32_stack[f * pixels..(f + 1) * pixels]
+                        .iter()
+                        .map(|&x| f64::from(x))
+                        .collect();
+                    let (wi, we) =
+                        cpu.integrate2d_with_errors_from_slice(&s32, shape.0, shape.1, n_rad, n_az);
+                    ref_f32_i[f * bins..(f + 1) * bins].copy_from_slice(&wi);
+                    ref_f32_e[f * bins..(f + 1) * bins].copy_from_slice(&we);
+
+                    let s64 = device_input(&f64_stack[f * pixels..(f + 1) * pixels], precision);
+                    let (wi, we) =
+                        cpu.integrate2d_with_errors_from_slice(&s64, shape.0, shape.1, n_rad, n_az);
+                    ref_f64_i[f * bins..(f + 1) * bins].copy_from_slice(&wi);
+                    ref_f64_e[f * bins..(f + 1) * bins].copy_from_slice(&we);
+                }
+
+                let mut out_i = vec![0.0; count * bins];
+                let mut out_e = vec![0.0; count * bins];
+                let slices_f32: Vec<&[f32]> =
+                    f32_stack[..count * pixels].chunks_exact(pixels).collect();
+                plan.integrate_frames_into(
+                    &slices_f32,
+                    &mut out_i,
+                    errors.then_some(out_e.as_mut_slice()),
+                )?;
+                let scale_f32: Vec<f64> = ref_f32_i.iter().map(|x| x.abs().max(1.0)).collect();
+                assert_close(&out_i, &ref_f32_i, &scale_f32, precision, "frames_into f32");
+                if errors {
+                    assert_close(
+                        &out_e,
+                        &ref_f32_e,
+                        &ref_f32_e,
+                        precision,
+                        "frames_into f32 err",
+                    );
+                }
+
+                // Multi-tile drain_into_slices check (3 tiles of 3 frames across both streams).
+                let mut chunk_i = vec![0.0; count * bins];
+                let mut chunk_e = vec![0.0; count * bins];
+                chunked.integrate_stack_into(
+                    &f32_stack[..count * pixels],
+                    &mut chunk_i,
+                    errors.then_some(chunk_e.as_mut_slice()),
+                )?;
+                assert_eq!(chunk_i, out_i);
+                if errors {
+                    assert_eq!(chunk_e, out_e);
+                }
+
+                let slices_f64: Vec<&[f64]> =
+                    f64_stack[..count * pixels].chunks_exact(pixels).collect();
+                plan.integrate_frames_into(
+                    &slices_f64,
+                    &mut out_i,
+                    errors.then_some(out_e.as_mut_slice()),
+                )?;
+                let scale_f64: Vec<f64> = ref_f64_i.iter().map(|x| x.abs().max(1.0)).collect();
+                assert_close(&out_i, &ref_f64_i, &scale_f64, precision, "frames_into f64");
+                if errors {
+                    assert_close(
+                        &out_e,
+                        &ref_f64_e,
+                        &ref_f64_e,
+                        precision,
+                        "frames_into f64 err",
+                    );
+                }
+
+                // Integer dtypes (CheckFinite=false for Compensated).
+                let slices_u16: Vec<&[u16]> =
+                    u16_stack[..count * pixels].chunks_exact(pixels).collect();
+                plan.integrate_frames_into(
+                    &slices_u16,
+                    &mut out_i,
+                    errors.then_some(out_e.as_mut_slice()),
+                )?;
+                for f in 0..count {
+                    let wide: Vec<f64> = slices_u16[f].iter().map(|&x| f64::from(x)).collect();
+                    let (wi, we) = cpu
+                        .integrate2d_with_errors_from_slice(&wide, shape.0, shape.1, n_rad, n_az);
+                    let sc: Vec<f64> = wi.iter().map(|x| x.abs().max(1.0)).collect();
+                    assert_close(&out_i[f * bins..(f + 1) * bins], &wi, &sc, precision, "u16");
+                    if errors {
+                        assert_close(
+                            &out_e[f * bins..(f + 1) * bins],
+                            &we,
+                            &we,
+                            precision,
+                            "u16 err",
+                        );
+                    }
+                }
+
+                let slices_u32: Vec<&[u32]> =
+                    u32_stack[..count * pixels].chunks_exact(pixels).collect();
+                plan.integrate_frames_into(
+                    &slices_u32,
+                    &mut out_i,
+                    errors.then_some(out_e.as_mut_slice()),
+                )?;
+                for f in 0..count {
+                    let wide: Vec<f64> = slices_u32[f].iter().map(|&x| f64::from(x)).collect();
+                    let (wi, we) = cpu
+                        .integrate2d_with_errors_from_slice(&wide, shape.0, shape.1, n_rad, n_az);
+                    let sc: Vec<f64> = wi.iter().map(|x| x.abs().max(1.0)).collect();
+                    assert_close(&out_i[f * bins..(f + 1) * bins], &wi, &sc, precision, "u32");
+                    if errors {
+                        assert_close(
+                            &out_e[f * bins..(f + 1) * bins],
+                            &we,
+                            &we,
+                            precision,
+                            "u32 err",
+                        );
+                    }
+                }
+
+                let slices_i32: Vec<&[i32]> =
+                    i32_stack[..count * pixels].chunks_exact(pixels).collect();
+                plan.integrate_frames_into(
+                    &slices_i32,
+                    &mut out_i,
+                    errors.then_some(out_e.as_mut_slice()),
+                )?;
+                for f in 0..count {
+                    let wide: Vec<f64> = slices_i32[f].iter().map(|&x| f64::from(x)).collect();
+                    let (wi, we) = cpu
+                        .integrate2d_with_errors_from_slice(&wide, shape.0, shape.1, n_rad, n_az);
+                    let sc: Vec<f64> = wi.iter().map(|x| x.abs().max(1.0)).collect();
+                    assert_close(&out_i[f * bins..(f + 1) * bins], &wi, &sc, precision, "i32");
+                    if errors {
+                        assert_close(
+                            &out_e[f * bins..(f + 1) * bins],
+                            &we,
+                            &we,
+                            precision,
+                            "i32 err",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn precompiled_ptx_matches_kernels_cu_and_exports_all_entries() {
         use sha2::{Digest, Sha256};
 
@@ -1451,6 +1710,8 @@ mod device {
                 "warp_iv",
                 "subwarp_i",
                 "subwarp_iv",
+                "thread_i",
+                "thread_iv",
             ] {
                 let entry = format!(".visible .entry {prefix}_{suffix}(");
                 assert!(

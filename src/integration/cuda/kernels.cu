@@ -1,7 +1,13 @@
 // Fixed-mask CSR gather. The storage type is independent of the sum policy.
-template<int Mode> struct Sum;
+// Integer pixels cannot be NaN or Inf and, with finite geometry weights, do not
+// overflow FLT_MAX; skipping CheckFinite removes the inner-loop branch.
+template<typename T> struct IsFloatPixel { static constexpr bool value = false; };
+template<> struct IsFloatPixel<float> { static constexpr bool value = true; };
+template<> struct IsFloatPixel<double> { static constexpr bool value = true; };
 
-template<> struct Sum<0> {
+template<int Mode, bool CheckFinite = true> struct Sum;
+
+template<bool CheckFinite> struct Sum<0, CheckFinite> {
     using Scalar = float;
     using WeightSq = float;
     float value;
@@ -16,21 +22,23 @@ template<> struct Sum<0> {
     __device__ __forceinline__ double result() const { return value; }
 };
 
-template<> struct Sum<1> {
+template<bool CheckFinite> struct Sum<1, CheckFinite> {
     using Scalar = float;
-    using WeightSq = Sum<1>;
+    using WeightSq = Sum<1, CheckFinite>;
     float hi;
     float lo;
     __device__ __forceinline__ void combine(Sum x) {
         // TwoSum with a persistent low component, also used for tree merges.
         // Explicit round-to-nearest intrinsics keep TwoSum exact with FMA enabled.
         float total = __fadd_rn(hi, x.hi);
-        if (!(fabsf(total) <= 3.40282347e+38f)) {
-            // Non-finite total (|x| > FLT_MAX or NaN): keep +-inf or NaN as the
-            // CPU does; TwoSum would turn an infinite total into NaN.
-            hi = total;
-            lo = 0.0f;
-            return;
+        if constexpr (CheckFinite) {
+            if (!(fabsf(total) <= 3.40282347e+38f)) {
+                // Non-finite total (|x| > FLT_MAX or NaN): keep +-inf or NaN as the
+                // CPU does; TwoSum would turn an infinite total into NaN.
+                hi = total;
+                lo = 0.0f;
+                return;
+            }
         }
         float part = __fsub_rn(total, hi);
         float error = __fadd_rn(__fsub_rn(hi, __fsub_rn(total, part)), __fsub_rn(x.hi, part));
@@ -57,7 +65,7 @@ template<> struct Sum<1> {
     __device__ __forceinline__ double result() const { return double(hi) + lo; }
 };
 
-template<> struct Sum<2> {
+template<bool CheckFinite> struct Sum<2, CheckFinite> {
     using Scalar = double;
     using WeightSq = double;
     double value;
@@ -75,7 +83,8 @@ template<> struct Sum<2> {
 template<typename Acc, bool Variance, int BinsPerBlock>
 __device__ __forceinline__ void reduce_and_store(
     Acc signal, Acc variance, unsigned thread, bool valid, double denominator,
-    double * __restrict__ result, Acc *shared_sig, Acc *shared_var) {
+    double * __restrict__ out_intensity, double * __restrict__ out_error,
+    Acc *shared_sig, Acc *shared_var) {
     constexpr unsigned Warps = 128 / 32;
     constexpr unsigned ThreadsPerBin = 128 / BinsPerBlock;
     constexpr int ReduceStart = ThreadsPerBin >= 32 ? 16 : (int)(ThreadsPerBin / 2);
@@ -100,9 +109,9 @@ __device__ __forceinline__ void reduce_and_store(
         __syncthreads();
     }
     if (valid && thread == 0) {
-        result[0] = denominator == 0 ? 0 : signal.result() / denominator;
+        *out_intensity = denominator == 0 ? 0 : signal.result() / denominator;
         if constexpr (Variance) {
-            result[1] = denominator == 0 ? 0 : sqrt(fmax(variance.result(), 0.0)) / fabs(denominator);
+            *out_error = denominator == 0 ? 0 : sqrt(fmax(variance.result(), 0.0)) / fabs(denominator);
         }
     }
 }
@@ -115,7 +124,7 @@ __device__ void gather_impl(const unsigned * __restrict__ rows,
                             const Pixel * __restrict__ frames,
                             double * __restrict__ output,
                             unsigned pixels, unsigned bins, unsigned num_frames) {
-    using Acc = Sum<Mode>;
+    using Acc = Sum<Mode, IsFloatPixel<Pixel>::value>;
     using Scalar = typename Acc::Scalar;
     constexpr unsigned ThreadsPerBin = 128 / BinsPerBlock;
     constexpr unsigned Warps = 128 / 32;
@@ -129,7 +138,7 @@ __device__ void gather_impl(const unsigned * __restrict__ rows,
     const unsigned end = valid ? __ldg(&rows[bin + 1]) : 0u;
     const double denominator = valid ? __ldg(&norm[bin]) : 0.0;
     const unsigned f0 = blockIdx.y * 4;
-    const unsigned out_stride = Variance ? 2 : 1;
+    const unsigned long long frame_stride = (unsigned long long)(Variance ? 2u : 1u) * bins;
 
     __shared__ Acc shared_sig[BinsPerBlock == 1 ? Warps : 1];
     __shared__ Acc shared_var[BinsPerBlock == 1 ? Warps : 1];
@@ -173,18 +182,22 @@ __device__ void gather_impl(const unsigned * __restrict__ rows,
                 }
             }
         }
+        double *base0 = output + (unsigned long long)(f0 + 0) * frame_stride + bin;
         reduce_and_store<Acc, Variance, BinsPerBlock>(
             sig0, var0, thread, valid, denominator,
-            output + ((unsigned long long)(f0 + 0) * bins + bin) * out_stride, shared_sig, shared_var);
+            base0, Variance ? base0 + bins : nullptr, shared_sig, shared_var);
+        double *base1 = output + (unsigned long long)(f0 + 1) * frame_stride + bin;
         reduce_and_store<Acc, Variance, BinsPerBlock>(
             sig1, var1, thread, valid, denominator,
-            output + ((unsigned long long)(f0 + 1) * bins + bin) * out_stride, shared_sig, shared_var);
+            base1, Variance ? base1 + bins : nullptr, shared_sig, shared_var);
+        double *base2 = output + (unsigned long long)(f0 + 2) * frame_stride + bin;
         reduce_and_store<Acc, Variance, BinsPerBlock>(
             sig2, var2, thread, valid, denominator,
-            output + ((unsigned long long)(f0 + 2) * bins + bin) * out_stride, shared_sig, shared_var);
+            base2, Variance ? base2 + bins : nullptr, shared_sig, shared_var);
+        double *base3 = output + (unsigned long long)(f0 + 3) * frame_stride + bin;
         reduce_and_store<Acc, Variance, BinsPerBlock>(
             sig3, var3, thread, valid, denominator,
-            output + ((unsigned long long)(f0 + 3) * bins + bin) * out_stride, shared_sig, shared_var);
+            base3, Variance ? base3 + bins : nullptr, shared_sig, shared_var);
     } else {
         for (unsigned f = f0; f < num_frames; ++f) {
             const Pixel * __restrict__ image = frames + (unsigned long long)f * pixels;
@@ -205,9 +218,10 @@ __device__ void gather_impl(const unsigned * __restrict__ rows,
                     }
                 }
             }
+            double *base = output + (unsigned long long)f * frame_stride + bin;
             reduce_and_store<Acc, Variance, BinsPerBlock>(
                 signal, variance, thread, valid, denominator,
-                output + ((unsigned long long)f * bins + bin) * out_stride, shared_sig, shared_var);
+                base, Variance ? base + bins : nullptr, shared_sig, shared_var);
         }
     }
 }
@@ -260,13 +274,21 @@ KERNEL(compensated_subwarp_i, 1, false, 16)
 KERNEL(compensated_subwarp_iv, 1, true, 16)
 KERNEL(double_subwarp_i, 2, false, 16)
 KERNEL(double_subwarp_iv, 2, true, 16)
+KERNEL(plain_thread_i, 0, false, 128)
+KERNEL(plain_thread_iv, 0, true, 128)
+KERNEL(compensated_thread_i, 1, false, 128)
+KERNEL(compensated_thread_iv, 1, true, 128)
+KERNEL(double_thread_i, 2, false, 128)
+KERNEL(double_thread_iv, 2, true, 128)
 #define TYPED_KERNELS(Prefix, Pixel, Mode) \
 STORED_KERNEL(Prefix##_block_i, float, Pixel, Mode, false, 1) \
 STORED_KERNEL(Prefix##_block_iv, float, Pixel, Mode, true, 1) \
 STORED_KERNEL(Prefix##_warp_i, float, Pixel, Mode, false, 4) \
 STORED_KERNEL(Prefix##_warp_iv, float, Pixel, Mode, true, 4) \
 STORED_KERNEL(Prefix##_subwarp_i, float, Pixel, Mode, false, 16) \
-STORED_KERNEL(Prefix##_subwarp_iv, float, Pixel, Mode, true, 16)
+STORED_KERNEL(Prefix##_subwarp_iv, float, Pixel, Mode, true, 16) \
+STORED_KERNEL(Prefix##_thread_i, float, Pixel, Mode, false, 128) \
+STORED_KERNEL(Prefix##_thread_iv, float, Pixel, Mode, true, 128)
 
 TYPED_KERNELS(u16_plain, unsigned short, 0)
 TYPED_KERNELS(u32_plain, unsigned, 0)
@@ -281,7 +303,9 @@ STORED_KERNEL(Prefix##_block_iv, double, Pixel, 2, true, 1) \
 STORED_KERNEL(Prefix##_warp_i, double, Pixel, 2, false, 4) \
 STORED_KERNEL(Prefix##_warp_iv, double, Pixel, 2, true, 4) \
 STORED_KERNEL(Prefix##_subwarp_i, double, Pixel, 2, false, 16) \
-STORED_KERNEL(Prefix##_subwarp_iv, double, Pixel, 2, true, 16)
+STORED_KERNEL(Prefix##_subwarp_iv, double, Pixel, 2, true, 16) \
+STORED_KERNEL(Prefix##_thread_i, double, Pixel, 2, false, 128) \
+STORED_KERNEL(Prefix##_thread_iv, double, Pixel, 2, true, 128)
 
 F64_KERNELS(full_f64, double)
 F64_KERNELS(f32_f64, float)

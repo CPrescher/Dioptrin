@@ -97,9 +97,9 @@ def compare_output(actual, reference, frames):
     for start in range(0, size, 16 * PATTERN):
         a, b = results[start:start + 16 * PATTERN], expected[start:start + 16 * PATTERN]
         np.testing.assert_allclose(a, b, rtol=1e-11, atol=1e-11)
-        diff = np.abs(a - b)
-        signal = max(signal, float(diff[::2].max()))
-        sigma = max(sigma, float(diff[1::2].max()))
+        diff = np.abs(a - b).reshape(-1, 2, PATTERN // 2)
+        signal = max(signal, float(diff[:, 0, :].max()))
+        sigma = max(sigma, float(diff[:, 1, :].max()))
     return dict(max_intensity_absolute_error=signal, max_std_absolute_error=sigma)
 
 

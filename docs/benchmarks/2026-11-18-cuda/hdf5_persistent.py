@@ -79,7 +79,7 @@ def main():
     parser.add_argument("--allow-unverified-build", action="store_true")
     parser.add_argument("--backends", nargs="+", choices=("cuda", "cpu_csr"), default=["cuda"])
     parser.add_argument("--extra-mask", type=Path)
-    parser.add_argument("--reference", type=Path, help="Optional frame-major f64 intensity/sigma pairs from the CPU")
+    parser.add_argument("--reference", type=Path, help="Optional per-frame planar f64 [intensity..., sigma...] reference from the CPU")
     parser.add_argument("--dataset", default="/entry_0000/ESRF-ID11/eiger/data")
     parser.add_argument("--nvrtc", type=Path)
     parser.add_argument("--threads", nargs="+", type=int, default=[4])

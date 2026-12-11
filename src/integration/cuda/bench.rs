@@ -533,7 +533,7 @@ fn benchmark_cuda() -> Result<()> {
         .filter(|layout| layout_names.split(',').any(|name| name == layout.name()))
         .collect();
     if layouts.is_empty() {
-        return Err("select block, warp or both CUDA layouts".into());
+        return Err("select one or more of block, warp, subwarp, thread CUDA layouts".into());
     }
     let pools: Vec<_> = cpu_threads
         .iter()
@@ -667,18 +667,11 @@ fn benchmark_cuda() -> Result<()> {
                                 row["layout"] = json!(layout.name());
                                 row["mode"] = json!(mode.name());
                                 row["samples_ms_per_batch"] = json!(samples);
-                                row["intensity_error"] = accuracy(
-                                    output.iter().step_by(stride).take(BINS as usize).copied(),
-                                    &reference,
-                                );
+                                row["intensity_error"] =
+                                    accuracy(output[..BINS as usize].iter().copied(), &reference);
                                 if errors {
                                     row["std_error"] = accuracy(
-                                        output
-                                            .iter()
-                                            .skip(1)
-                                            .step_by(stride)
-                                            .take(BINS as usize)
-                                            .copied(),
+                                        output[BINS as usize..2 * BINS as usize].iter().copied(),
                                         &sigma,
                                     );
                                 }

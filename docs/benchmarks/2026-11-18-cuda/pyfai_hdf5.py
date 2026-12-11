@@ -155,7 +155,7 @@ def prepare_worker(config):
         free, ready = Queue(), Queue()
         for slot in buffers:
             free.put(slot)
-        patterns = np.empty((count, BINS, 2), dtype="<f8")
+        patterns = np.empty((count, 2, BINS), dtype="<f8")
 
         def produce():
             read_s = 0.0
@@ -232,8 +232,8 @@ def prepare_worker(config):
                         integrate(ai, inputs[0]),
                     )
                     for i, result in enumerate(results, offset):
-                        patterns[i, :, 0] = result.intensity
-                        patterns[i, :, 1] = result.sigma
+                        patterns[i, 0, :] = result.intensity
+                        patterns[i, 1, :] = result.sigma
                     compute_s += perf_counter() - started
                     for slot in slots:
                         free.put(True if fabio else slot)
@@ -241,7 +241,7 @@ def prepare_worker(config):
                 free.put(None)
             read_s = reader.result()
         pipeline_s = perf_counter() - pipeline_start
-        if not np.isfinite(patterns).all() or not np.any(patterns[:, :, 0] > 0):
+        if not np.isfinite(patterns).all() or not np.any(patterns[:, 0, :] > 0):
             raise ValueError("invalid integration output")
         patterns.tofile(config["output"])
         import psutil
@@ -419,7 +419,7 @@ def main():
                         with ThreadPoolExecutor(max_workers=readers) as pool:
                             list(pool.map(run_shard, range(readers)))
                         pattern = np.concatenate([np.fromfile(output, dtype="<f8") for output, *_ in shards])
-                        pattern = pattern.reshape(count, BINS, 2)
+                        pattern = pattern.reshape(count, 2, BINS)
                         elapsed = perf_counter() - started
                         reads = disk_delta(before)
                 rows = [json.loads(stats.read_text(encoding="utf-8")) for _, stats, *_ in shards]
