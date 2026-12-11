@@ -65,7 +65,7 @@ fn gpu_full_f64() -> Result<()> {
         .filter(|layout| layout_names.split(',').any(|name| name == layout.name()))
         .collect();
     if layouts.is_empty() {
-        return Err("select block, warp or both CUDA layouts".into());
+        return Err("select one or more of block, warp, subwarp, thread CUDA layouts".into());
     }
     let batches = env::var("DIOPTRIN_CUDA_BATCHES").unwrap_or_else(|_| "64".into());
     let repeats = env::var("DIOPTRIN_CUDA_REPEATS").map_or(Ok(7), |s| s.parse::<usize>())?;
@@ -177,8 +177,8 @@ fn gpu_full_f64() -> Result<()> {
                         json!({
                             "type": "gpu_full_f64", "case": name, "method": label, "frames": frames,
                             "memory": memory, "layout": layout.name(), "samples_ms_per_batch": samples,
-                            "intensity_error": accuracy(first.iter().step_by(2).copied(), &intensity),
-                            "std_error": accuracy(first[1..].iter().step_by(2).copied(), &sigma),
+                            "intensity_error": accuracy(first[..BINS as usize].iter().copied(), &intensity),
+                            "std_error": accuracy(first[BINS as usize..2 * BINS as usize].iter().copied(), &sigma),
                         }),
                     )
                 };

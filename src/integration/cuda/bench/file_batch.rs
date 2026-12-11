@@ -172,7 +172,8 @@ fn cpu_files(
                     let (_, intensity, sigma) =
                         integrator.integrate_tiff1d::<true>(frame, BINS as usize);
                     phases.cpu_integrate_worker_ms += elapsed_ms(start);
-                    values.extend(intensity.into_iter().zip(sigma).flat_map(|(i, s)| [i, s]));
+                    values.extend(intensity);
+                    values.extend(sigma);
                 }
                 Ok::<_, String>((values, phases))
             })
