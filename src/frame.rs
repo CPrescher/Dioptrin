@@ -9,6 +9,24 @@ mod tiff_input;
 #[doc(hidden)]
 pub use self::tiff_input::TiffFrame;
 
+macro_rules! with_decoding_result {
+    ($result:expr, |$v:ident| $body:expr) => {{
+        match $result {
+            ::tiff::decoder::DecodingResult::U8($v) => $body,
+            ::tiff::decoder::DecodingResult::U16($v) => $body,
+            ::tiff::decoder::DecodingResult::U32($v) => $body,
+            ::tiff::decoder::DecodingResult::U64($v) => $body,
+            ::tiff::decoder::DecodingResult::I8($v) => $body,
+            ::tiff::decoder::DecodingResult::I16($v) => $body,
+            ::tiff::decoder::DecodingResult::I32($v) => $body,
+            ::tiff::decoder::DecodingResult::I64($v) => $body,
+            ::tiff::decoder::DecodingResult::F32($v) => $body,
+            ::tiff::decoder::DecodingResult::F64($v) => $body,
+        }
+    }};
+}
+pub(crate) use with_decoding_result;
+
 /// Conversion performed before the existing f64 arithmetic in CSR kernels.
 pub(crate) trait Pixel: Copy + Send + Sync {
     fn to_f64(self) -> f64;
@@ -73,16 +91,10 @@ impl Frame {
         self.data.reserve(size);
 
         match image {
-            DecodingResult::U8(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
-            DecodingResult::U16(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
-            DecodingResult::U32(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
-            DecodingResult::U64(v) => convert_and_flip_into_u64(&v, dim2, dim1, &mut self.data),
-            DecodingResult::I8(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
-            DecodingResult::I16(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
-            DecodingResult::I32(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
-            DecodingResult::I64(v) => convert_and_flip_into_i64(&v, dim2, dim1, &mut self.data),
-            DecodingResult::F32(v) => convert_and_flip_into(&v, dim2, dim1, &mut self.data),
             DecodingResult::F64(v) => flip_ud_into_f64(&v, dim2, dim1, &mut self.data),
+            other => with_decoding_result!(other, |v| {
+                convert_and_flip_into(&v, dim2, dim1, &mut self.data);
+            }),
         }
 
         self.dim1 = dim1;
@@ -159,18 +171,7 @@ pub(crate) fn require_single_channel<R: Read + Seek>(
 
 /// Number of samples in a decoded TIFF buffer.
 fn decoded_len(image: &DecodingResult) -> usize {
-    match image {
-        DecodingResult::U8(v) => v.len(),
-        DecodingResult::U16(v) => v.len(),
-        DecodingResult::U32(v) => v.len(),
-        DecodingResult::U64(v) => v.len(),
-        DecodingResult::I8(v) => v.len(),
-        DecodingResult::I16(v) => v.len(),
-        DecodingResult::I32(v) => v.len(),
-        DecodingResult::I64(v) => v.len(),
-        DecodingResult::F32(v) => v.len(),
-        DecodingResult::F64(v) => v.len(),
-    }
+    with_decoding_result!(image, |v| v.len())
 }
 
 /// Invariant behind [`require_single_channel`]: the decoded buffer holds
@@ -194,40 +195,15 @@ pub(crate) fn check_decoded_len(
 
 /// Convert to f64 and flip up-down in a single pass into a caller-supplied buffer.
 #[inline]
-fn convert_and_flip_into<T: Copy + Into<f64>>(
-    array: &[T],
-    row_len: usize,
-    n_rows: usize,
-    out: &mut Vec<f64>,
-) {
+fn convert_and_flip_into<P: Pixel>(array: &[P], row_len: usize, n_rows: usize, out: &mut Vec<f64>) {
     for row in (0..n_rows).rev() {
         let start = row * row_len;
         let end = start + row_len;
-        out.extend(array[start..end].iter().map(|&x| x.into()));
+        out.extend(array[start..end].iter().map(|&x| x.to_f64()));
     }
 }
 
-/// u64 doesn't impl `Into<f64>` due to precision loss — use `as f64`.
-#[inline]
-fn convert_and_flip_into_u64(array: &[u64], row_len: usize, n_rows: usize, out: &mut Vec<f64>) {
-    for row in (0..n_rows).rev() {
-        let start = row * row_len;
-        let end = start + row_len;
-        out.extend(array[start..end].iter().map(|&x| x as f64));
-    }
-}
-
-/// i64 doesn't impl `Into<f64>` due to precision loss — use `as f64`.
-#[inline]
-fn convert_and_flip_into_i64(array: &[i64], row_len: usize, n_rows: usize, out: &mut Vec<f64>) {
-    for row in (0..n_rows).rev() {
-        let start = row * row_len;
-        let end = start + row_len;
-        out.extend(array[start..end].iter().map(|&x| x as f64));
-    }
-}
-
-/// Flip up-down for f64 data (no conversion needed).
+/// Flip up-down for f64 data (memcpy per row without element-wise conversion).
 #[inline]
 fn flip_ud_into_f64(array: &[f64], row_len: usize, n_rows: usize, out: &mut Vec<f64>) {
     for row in (0..n_rows).rev() {

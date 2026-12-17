@@ -16,8 +16,7 @@ fn same(a: &[f64], b: &[f64]) {
 }
 
 fn pointer(pixels: &tiff::decoder::DecodingResult) -> usize {
-    macro_rules! ptr { ($($variant:ident),*) => {match pixels {$(tiff::decoder::DecodingResult::$variant(v)=>v.as_ptr() as usize,)*}}; }
-    ptr!(U8, U16, U32, U64, I8, I16, I32, I64, F32, F64)
+    with_decoding_result!(pixels, |v| v.as_ptr() as usize)
 }
 
 #[test]
@@ -241,7 +240,6 @@ fn colour_tiffs_are_rejected_by_every_loader() {
         typed.reload(&gray).unwrap();
         assert_eq!(err(typed.reload(path)), expected);
         assert_eq!((typed.dim1, typed.dim2), (0, 0));
-        assert!(typed.legacy().is_none());
         let mut frame = Frame::from_tiff(gray.clone()).unwrap();
         assert_eq!(err(frame.reload_from_tiff(path.clone())), expected);
 

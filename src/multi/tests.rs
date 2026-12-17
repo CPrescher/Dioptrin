@@ -1109,3 +1109,43 @@ fn pixels_outside_the_radial_range_do_not_leak_into_edge_bins() {
         }
     }
 }
+
+#[test]
+fn integrate1d_frames_and_slices_match_bit_for_bit() {
+    let g1 = geometry(16, 16);
+    let mut p2 = g1.poni.clone();
+    p2.poni1 += 0.005;
+    p2.poni2 -= 0.004;
+    let g2 = Geometry::new(16, 16, p2);
+    let ai1 = ai(g1, IntegrationMethod::PixelSplit);
+    let ai2 = ai(g2, IntegrationMethod::PixelSplit);
+    let multi = MultiIntegrator::new(vec![ai1, ai2]);
+
+    let f1 = Frame {
+        name: "f1".into(),
+        data: (0..256).map(|i| 10.0 + (i % 17) as f64).collect(),
+        dim1: 16,
+        dim2: 16,
+    };
+    let f2 = Frame {
+        name: "f2".into(),
+        data: (0..256).map(|i| 20.0 + (i % 11) as f64).collect(),
+        dim1: 16,
+        dim2: 16,
+    };
+    let slices = [
+        (f1.data.as_slice(), f1.dim1, f1.dim2),
+        (f2.data.as_slice(), f2.dim1, f2.dim2),
+    ];
+
+    let (r_f, y_f) = multi.integrate1d(&[&f1, &f2], 32);
+    let (r_s, y_s) = multi.integrate1d_from_slices(&slices, 32);
+    assert_eq!(r_f, r_s);
+    assert_eq!(y_f, y_s);
+
+    let (re_f, ye_f, se_f) = multi.integrate1d_with_errors(&[&f1, &f2], 32);
+    let (re_s, ye_s, se_s) = multi.integrate1d_with_errors_from_slices(&slices, 32);
+    assert_eq!(re_f, re_s);
+    assert_eq!(ye_f, ye_s);
+    assert_eq!(se_f, se_s);
+}

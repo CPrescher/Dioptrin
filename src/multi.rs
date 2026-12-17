@@ -152,10 +152,7 @@ impl MultiIntegrator {
         n_azimuthal: usize,
         options: &Multi2dOptions,
     ) -> Result<Multi2dResult, String> {
-        let slices: Vec<_> = frames
-            .iter()
-            .map(|f| (f.data.as_slice(), f.dim1, f.dim2))
-            .collect();
+        let slices = frames_to_slices(frames);
         self.integrate2d_from_slices(&slices, n_radial, n_azimuthal, options)
     }
 
@@ -349,29 +346,8 @@ impl MultiIntegrator {
             self.integrators.len(),
             "Number of frames must match number of integrators"
         );
-
-        let mut total_signal = vec![0.0; n_points];
-        let mut total_norm = vec![0.0; n_points];
-        let mut bins = Vec::new();
-
-        for (integrator, frame) in self.integrators.iter().zip(frames.iter()) {
-            let raw = integrator.integrate1d_raw(frame, n_points);
-            if bins.is_empty() {
-                bins = raw.bins;
-            }
-            for j in 0..n_points {
-                total_signal[j] += raw.sum_signal[j];
-                total_norm[j] += raw.sum_norm[j];
-            }
-        }
-
-        let intensity: Vec<f64> = total_signal
-            .iter()
-            .zip(total_norm.iter())
-            .map(|(&s, &n)| if n == 0.0 { 0.0 } else { s / n })
-            .collect();
-
-        (bins, intensity)
+        let slices = frames_to_slices(frames);
+        self.integrate1d_from_slices(&slices, n_points)
     }
 
     /// Integrate one frame per detector and merge into a single 1D pattern with errors.
@@ -385,42 +361,8 @@ impl MultiIntegrator {
             self.integrators.len(),
             "Number of frames must match number of integrators"
         );
-
-        let mut total_signal = vec![0.0; n_points];
-        let mut total_norm = vec![0.0; n_points];
-        let mut total_var = vec![0.0; n_points];
-        let mut bins = Vec::new();
-
-        for (integrator, frame) in self.integrators.iter().zip(frames.iter()) {
-            let raw = integrator.integrate1d_raw_with_variance(frame, n_points);
-            if bins.is_empty() {
-                bins = raw.bins;
-            }
-            let var = raw.sum_variance.unwrap();
-            for j in 0..n_points {
-                total_signal[j] += raw.sum_signal[j];
-                total_norm[j] += raw.sum_norm[j];
-                total_var[j] += var[j];
-            }
-        }
-
-        let mut intensity = Vec::with_capacity(n_points);
-        let mut sigma = Vec::with_capacity(n_points);
-        for j in 0..n_points {
-            if total_norm[j] == 0.0 {
-                intensity.push(0.0);
-                sigma.push(0.0);
-            } else {
-                intensity.push(total_signal[j] / total_norm[j]);
-                sigma.push(
-                    (total_var[j] / (total_norm[j] * total_norm[j]))
-                        .max(0.0)
-                        .sqrt(),
-                );
-            }
-        }
-
-        (bins, intensity, sigma)
+        let slices = frames_to_slices(frames);
+        self.integrate1d_with_errors_from_slices(&slices, n_points)
     }
 
     /// Integrate one slice per detector and merge into a single 1D pattern.
@@ -429,33 +371,7 @@ impl MultiIntegrator {
         slices: &[(&[f64], usize, usize)],
         n_points: usize,
     ) -> (Vec<f64>, Vec<f64>) {
-        assert_eq!(
-            slices.len(),
-            self.integrators.len(),
-            "Number of slices must match number of integrators"
-        );
-
-        let mut total_signal = vec![0.0; n_points];
-        let mut total_norm = vec![0.0; n_points];
-        let mut bins = Vec::new();
-
-        for (integrator, &(data, dim1, dim2)) in self.integrators.iter().zip(slices.iter()) {
-            let raw = integrator.integrate1d_raw_from_slice(data, dim1, dim2, n_points);
-            if bins.is_empty() {
-                bins = raw.bins;
-            }
-            for j in 0..n_points {
-                total_signal[j] += raw.sum_signal[j];
-                total_norm[j] += raw.sum_norm[j];
-            }
-        }
-
-        let intensity: Vec<f64> = total_signal
-            .iter()
-            .zip(total_norm.iter())
-            .map(|(&s, &n)| if n == 0.0 { 0.0 } else { s / n })
-            .collect();
-
+        let (bins, intensity, _) = self.integrate1d_slices_impl(slices, n_points, false);
         (bins, intensity)
     }
 
@@ -465,6 +381,15 @@ impl MultiIntegrator {
         slices: &[(&[f64], usize, usize)],
         n_points: usize,
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        self.integrate1d_slices_impl(slices, n_points, true)
+    }
+
+    fn integrate1d_slices_impl(
+        &self,
+        slices: &[(&[f64], usize, usize)],
+        n_points: usize,
+        errors: bool,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         assert_eq!(
             slices.len(),
             self.integrators.len(),
@@ -473,36 +398,48 @@ impl MultiIntegrator {
 
         let mut total_signal = vec![0.0; n_points];
         let mut total_norm = vec![0.0; n_points];
-        let mut total_var = vec![0.0; n_points];
+        let mut total_var = if errors {
+            vec![0.0; n_points]
+        } else {
+            Vec::new()
+        };
         let mut bins = Vec::new();
 
         for (integrator, &(data, dim1, dim2)) in self.integrators.iter().zip(slices.iter()) {
-            let raw =
-                integrator.integrate1d_raw_with_variance_from_slice(data, dim1, dim2, n_points);
+            let raw = if errors {
+                integrator.integrate1d_raw_with_variance_from_slice(data, dim1, dim2, n_points)
+            } else {
+                integrator.integrate1d_raw_from_slice(data, dim1, dim2, n_points)
+            };
             if bins.is_empty() {
                 bins = raw.bins;
             }
-            let var = raw.sum_variance.unwrap();
             for j in 0..n_points {
                 total_signal[j] += raw.sum_signal[j];
                 total_norm[j] += raw.sum_norm[j];
-                total_var[j] += var[j];
+            }
+            if errors {
+                let var = raw.sum_variance.unwrap();
+                for j in 0..n_points {
+                    total_var[j] += var[j];
+                }
             }
         }
 
         let mut intensity = Vec::with_capacity(n_points);
-        let mut sigma = Vec::with_capacity(n_points);
+        let mut sigma = Vec::with_capacity(if errors { n_points } else { 0 });
         for j in 0..n_points {
-            if total_norm[j] == 0.0 {
+            let n = total_norm[j];
+            if n == 0.0 {
                 intensity.push(0.0);
-                sigma.push(0.0);
+                if errors {
+                    sigma.push(0.0);
+                }
             } else {
-                intensity.push(total_signal[j] / total_norm[j]);
-                sigma.push(
-                    (total_var[j] / (total_norm[j] * total_norm[j]))
-                        .max(0.0)
-                        .sqrt(),
-                );
+                intensity.push(total_signal[j] / n);
+                if errors {
+                    sigma.push((total_var[j] / (n * n)).max(0.0).sqrt());
+                }
             }
         }
 
@@ -513,4 +450,11 @@ impl MultiIntegrator {
     pub fn integrators(&self) -> &[Arc<Integrator>] {
         &self.integrators
     }
+}
+
+fn frames_to_slices<'a>(frames: &[&'a Frame]) -> Vec<(&'a [f64], usize, usize)> {
+    frames
+        .iter()
+        .map(|f| (f.data.as_slice(), f.dim1, f.dim2))
+        .collect()
 }
