@@ -294,6 +294,34 @@ impl PyIntegrationResult {
     }
 }
 
+impl From<crate::integration::Fixed1dResult> for PyIntegrationResult {
+    fn from(result: crate::integration::Fixed1dResult) -> Self {
+        Self {
+            radial: Some(result.radial),
+            azimuthal: None,
+            intensity: result.intensity,
+            errors: result.errors,
+            azimuthal_std: None,
+            n_radial: None,
+            n_azimuthal: None,
+        }
+    }
+}
+
+impl From<crate::integration::Fixed2dResult> for PyIntegrationResult {
+    fn from(result: crate::integration::Fixed2dResult) -> Self {
+        Self {
+            radial: result.radial,
+            azimuthal: result.azimuthal,
+            intensity: result.intensity,
+            errors: result.errors,
+            azimuthal_std: None,
+            n_radial: Some(result.n_radial),
+            n_azimuthal: Some(result.n_azimuthal),
+        }
+    }
+}
+
 /// Rust-side batch outcome, built off the interpreter by the batch paths and
 /// turned into a Python [`PyBatchResult`] when it is handed to Python.
 pub struct BatchEntry {

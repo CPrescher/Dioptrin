@@ -257,7 +257,7 @@ impl PreparedCsr {
             .unwrap_or(self)
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
     pub(crate) fn fixed_csr_parts<'a>(
         &'a self,
         mask: Option<&[u8]>,

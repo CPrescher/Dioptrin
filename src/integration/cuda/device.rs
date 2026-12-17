@@ -26,29 +26,29 @@ use rayon::prelude::*;
 use super::{
     Bslz4Dtype, Cuda1dOptions, Cuda1dPlan, CudaError, CudaInfo, CudaPrecision, sealed::Frames,
 };
+use crate::integration::gpu_common::{
+    Bslz4Tile, DEFAULT_BATCH_BYTES, FRAMES_PER_LAUNCH, HostTableError, LayoutRounding,
+    PARALLEL_STAGE_THRESHOLD, SLOT_BYTES as PINNED_SLOT_BYTES, choose_layout, parse_bslz4_tile,
+    stage_slices,
+};
+pub(super) use crate::integration::gpu_common::{HostTable, Layout};
 use crate::integration::{Fixed1dResult, InputOrder, Integrator};
-use crate::lut::prepared::Columns;
 #[cfg(test)]
 use {super::check_configuration, cudarc::driver::HostSlice};
 
 /// CUDA API version of the cudarc bindings selected in `Cargo.toml`
 /// (feature `cuda-13040`).
 const BINDINGS_VERSION: (u32, u32) = (13, 4);
-/// Default chunk budget cap.
-const DEFAULT_BATCH_BYTES: usize = 1 << 30;
-/// Frames per kernel launch, which bounds the work of one launch on display
-/// GPUs with a watchdog.
-const FRAMES_PER_LAUNCH: u32 = 256;
-/// Minimum element count before staging into pinned host memory uses Rayon.
-const PARALLEL_STAGE_THRESHOLD: usize = 65_536;
-/// Target pinned staging size per pipeline slot (192 MiB: holds 4 Eiger 9M f32 frames).
-const PINNED_SLOT_BYTES: usize = 192 << 20;
 /// Maximum average entries per bin that prefer `Layout::Thread` (1 thread/bin, ideal for sparse 2D).
 const THREAD_MAX_ENTRIES_PER_BIN: usize = 4;
-/// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for 2D).
-const SUBWARP_MAX_ENTRIES_PER_BIN: usize = 256;
-/// Maximum average entries per bin that still prefer `Layout::Warp` over `Layout::Block`.
-const WARP_MAX_ENTRIES_PER_BIN: usize = 5000;
+
+fn map_table_error(error: HostTableError) -> CudaError {
+    match error {
+        HostTableError::Unsupported(msg) => CudaError::Unsupported(msg),
+        HostTableError::InvalidInput(msg) => CudaError::InvalidInput(msg),
+        HostTableError::Device(msg) => CudaError::Device(msg),
+    }
+}
 
 impl From<DriverError> for CudaError {
     fn from(error: DriverError) -> Self {
@@ -93,37 +93,6 @@ impl Accumulation {
             Self::Plain => "plain",
             Self::Compensated => "compensated",
             Self::Double => "double",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Layout {
-    Block,
-    Warp,
-    SubWarp,
-    Thread,
-}
-
-impl Layout {
-    #[cfg(test)]
-    pub(super) const ALL: [Self; 4] = [Self::Block, Self::Warp, Self::SubWarp, Self::Thread];
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Block => "block",
-            Self::Warp => "warp",
-            Self::SubWarp => "subwarp",
-            Self::Thread => "thread",
-        }
-    }
-
-    pub(super) fn bins_per_block(self) -> u32 {
-        match self {
-            Self::Block => 1,
-            Self::Warp => 4,
-            Self::SubWarp => 16,
-            Self::Thread => 128,
         }
     }
 }
@@ -495,43 +464,6 @@ fn settle(stream: &CudaStream) {
     }));
 }
 
-/// The host CSR table in device index types, borrowed from the integrator's
-/// cached lookup table where possible.
-pub(super) struct HostTable<'a> {
-    pub(super) pixels: u32,
-    pub(super) bins: u32,
-    pub(super) entries: u32,
-    pub(super) rows: Vec<u32>,
-    pub(super) columns: Cow<'a, [u32]>,
-    pub(super) weights: Option<&'a [f64]>,
-    pub(super) denominator: &'a [f64],
-    pub(super) radial: Vec<f64>,
-}
-
-fn remap_columns_for_order<'a>(
-    columns: Cow<'a, [u32]>,
-    shape: (usize, usize),
-    order: InputOrder,
-) -> Cow<'a, [u32]> {
-    match order {
-        InputOrder::Detector => columns,
-        InputOrder::FlipVertical => {
-            let rows = shape.0 as u32;
-            let cols = shape.1 as u32;
-            Cow::Owned(
-                columns
-                    .iter()
-                    .map(|&idx| {
-                        let r = idx / cols;
-                        let c = idx % cols;
-                        (rows - 1 - r) * cols + c
-                    })
-                    .collect(),
-            )
-        }
-    }
-}
-
 /// Builds (or reuses) the integrator's masked 1D CSR table and strict `f64`
 /// denominators, and passes them to `use_table`. The configuration must
 /// already have passed `check_configuration`.
@@ -542,60 +474,15 @@ pub(super) fn with_table<R>(
     order: InputOrder,
     use_table: impl FnOnce(&HostTable<'_>) -> Result<R, CudaError>,
 ) -> Result<R, CudaError> {
-    let too_large = || CudaError::Unsupported("the CUDA table exceeds 32-bit indices".into());
-    let pixels = u32::try_from(shape.0 * shape.1).map_err(|_| too_large())?;
-    let n_bins = u32::try_from(bins).map_err(|_| too_large())?;
-    let view = integrator.for_shape(shape.0, shape.1);
-    let norm = view.normalization();
-    let key = integrator.one_d_key(bins);
-    let lut = view.ensure_lut1d(key);
-    let mask = integrator.mask.as_ref().map(|mask| mask.data.as_slice());
-    let (table, denominator) = lut.fixed_csr_parts(mask, &norm);
-    let rows = table
-        .row_ptr
-        .iter()
-        .map(|&row| u32::try_from(row))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| too_large())?;
-    let entries = rows
-        .last()
-        .copied()
-        .ok_or_else(|| CudaError::Device("the CUDA table has no rows".into()))?;
-    if entries > u32::MAX - 128 {
-        return Err(CudaError::Unsupported(format!(
-            "the CUDA table has {entries} entries; at most {} are supported",
-            u32::MAX - 128
-        )));
-    }
-    if rows.len() != bins + 1 || denominator.len() != bins {
-        return Err(CudaError::Device(
-            "the CUDA table does not match the requested bins".into(),
-        ));
-    }
-    let columns = remap_columns_for_order(
-        match &table.col_idx {
-            Columns::Compact(columns) => Cow::Borrowed(columns.as_slice()),
-            Columns::Wide(columns) => Cow::Owned(
-                columns
-                    .iter()
-                    .map(|&column| u32::try_from(column))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| too_large())?,
-            ),
-        },
+    crate::integration::gpu_common::with_table_1d(
+        integrator,
         shape,
+        bins,
         order,
-    );
-    use_table(&HostTable {
-        pixels,
-        bins: n_bins,
-        entries,
-        rows,
-        columns,
-        weights: table.values.as_deref(),
-        denominator,
-        radial: lut.bins(),
-    })
+        "CUDA",
+        map_table_error,
+        use_table,
+    )
 }
 
 /// Builds (or reuses) the integrator's masked 2D CSR table and strict `f64`
@@ -609,82 +496,16 @@ pub(super) fn with_table_2d<R>(
     order: InputOrder,
     use_table: impl FnOnce(&HostTable<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<R, CudaError>,
 ) -> Result<R, CudaError> {
-    let too_large = || CudaError::Unsupported("the CUDA table exceeds 32-bit indices".into());
-    let pixels = u32::try_from(shape.0 * shape.1).map_err(|_| too_large())?;
-    let total_bins = n_radial.checked_mul(n_azimuthal).ok_or_else(too_large)?;
-    let n_bins = u32::try_from(total_bins).map_err(|_| too_large())?;
-    let view = integrator.for_shape(shape.0, shape.1);
-    let norm = view.normalization();
-    let (key, radial_axis, azimuthal_axis) = match azimuthal_range {
-        None => {
-            let key = integrator
-                .try_lut2d_key(&view, n_radial, n_azimuthal)
-                .map_err(CudaError::InvalidInput)?;
-            let radial = integrator.radial_range().map(|(lo, hi)| {
-                crate::math::histogram::bins(n_radial, lo, (hi - lo) / n_radial as f64)
-            });
-            (key, radial, None)
-        }
-        Some(range) => {
-            let grid = integrator
-                .azimuthal_range_grid(&view, n_radial, n_azimuthal, range)
-                .map_err(CudaError::InvalidInput)?;
-            let rad = grid.radial_centers();
-            let az = grid.azimuthal_centers();
-            (integrator.shared_grid_key(grid), Some(rad), Some(az))
-        }
-    };
-    let lut = view.ensure_lut2d(key);
-    let mask = integrator.mask.as_ref().map(|mask| mask.data.as_slice());
-    let (table, denominator) = lut.fixed_csr_parts(mask, &norm);
-    let rows = table
-        .row_ptr
-        .iter()
-        .map(|&row| u32::try_from(row))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| too_large())?;
-    let entries = rows
-        .last()
-        .copied()
-        .ok_or_else(|| CudaError::Device("the CUDA table has no rows".into()))?;
-    if entries > u32::MAX - 128 {
-        return Err(CudaError::Unsupported(format!(
-            "the CUDA table has {entries} entries; at most {} are supported",
-            u32::MAX - 128
-        )));
-    }
-    if rows.len() != total_bins + 1 || denominator.len() != total_bins {
-        return Err(CudaError::Device(
-            "the CUDA table does not match the requested 2D bins".into(),
-        ));
-    }
-    let columns = remap_columns_for_order(
-        match &table.col_idx {
-            Columns::Compact(columns) => Cow::Borrowed(columns.as_slice()),
-            Columns::Wide(columns) => Cow::Owned(
-                columns
-                    .iter()
-                    .map(|&column| u32::try_from(column))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| too_large())?,
-            ),
-        },
+    crate::integration::gpu_common::with_table_2d(
+        integrator,
         shape,
+        n_radial,
+        n_azimuthal,
+        azimuthal_range,
         order,
-    );
-    use_table(
-        &HostTable {
-            pixels,
-            bins: n_bins,
-            entries,
-            rows,
-            columns,
-            weights: table.values.as_deref(),
-            denominator,
-            radial: Vec::new(),
-        },
-        radial_axis,
-        azimuthal_axis,
+        "CUDA",
+        map_table_error,
+        use_table,
     )
 }
 
@@ -818,7 +639,7 @@ impl<T: DeviceRepr> Plan<T> {
                 "CUDA launch exceeds its buffers or is empty".into(),
             ));
         }
-        let groups = self.bins.div_ceil(kernel.layout.bins_per_block());
+        let groups = self.bins.div_ceil(kernel.layout.bins_per_group());
         // Bound one launch on display GPUs with a watchdog.
         let per_launch = FRAMES_PER_LAUNCH;
         for first in (0..frames).step_by(per_launch as usize) {
@@ -1096,73 +917,110 @@ impl PinnedBytes {
     }
 }
 
+/// Active input dtype buffers for one pipeline slot; switching dtypes drops the
+/// previous dtype's device and pinned-host allocations automatically.
+#[derive(Default)]
+enum TypedInputSlot {
+    #[default]
+    Empty,
+    U16 {
+        dev: Option<CudaSlice<u16>>,
+        pinned: Option<PinnedHostSlice<u16>>,
+    },
+    U32 {
+        dev: Option<CudaSlice<u32>>,
+        pinned: Option<PinnedHostSlice<u32>>,
+    },
+    I32 {
+        dev: Option<CudaSlice<i32>>,
+        pinned: Option<PinnedHostSlice<i32>>,
+    },
+    F32 {
+        dev: Option<CudaSlice<f32>>,
+        pinned: Option<PinnedHostSlice<f32>>,
+    },
+    F64 {
+        dev: Option<CudaSlice<f64>>,
+        pinned: Option<PinnedHostSlice<f64>>,
+    },
+}
+
+macro_rules! typed_slot_accessor {
+    ($fn_name:ident, $variant:ident, $ty:ty) => {
+        fn $fn_name(
+            &mut self,
+        ) -> (
+            &mut Option<CudaSlice<$ty>>,
+            &mut Option<PinnedHostSlice<$ty>>,
+        ) {
+            if !matches!(self, Self::$variant { .. }) {
+                *self = Self::$variant {
+                    dev: None,
+                    pinned: None,
+                };
+            }
+            match self {
+                Self::$variant { dev, pinned } => (dev, pinned),
+                _ => unreachable!(),
+            }
+        }
+    };
+}
+
+impl TypedInputSlot {
+    typed_slot_accessor!(u16, U16, u16);
+    typed_slot_accessor!(u32, U32, u32);
+    typed_slot_accessor!(i32, I32, i32);
+    typed_slot_accessor!(f32, F32, f32);
+    typed_slot_accessor!(f64, F64, f64);
+
+    /// Drops cached device/pinned buffers if they belong to a different dtype
+    /// than `frames` will use, before other scratch buffers are reserved.
+    fn retain_for(&mut self, tables: &Tables, frames: &Frames<'_, '_>) {
+        let keep = match (tables, frames) {
+            (_, Frames::U16(_)) => matches!(self, Self::U16 { .. }),
+            (_, Frames::U32(_)) => matches!(self, Self::U32 { .. }),
+            (_, Frames::I32(_)) => matches!(self, Self::I32 { .. }),
+            (Tables::Double { .. }, Frames::F64(_)) => matches!(self, Self::F64 { .. }),
+            (Tables::Single { .. }, Frames::F32(_) | Frames::F64(_))
+            | (Tables::Double { .. }, Frames::F32(_)) => matches!(self, Self::F32 { .. }),
+        };
+        if !keep {
+            *self = Self::Empty;
+        }
+    }
+
+    /// Drops cached device/pinned buffers if they belong to a different dtype
+    /// than `dtype`, before compressed staging buffers are reserved.
+    fn retain_for_bslz4(&mut self, dtype: Bslz4Dtype) {
+        let keep = match dtype {
+            Bslz4Dtype::U16 => matches!(self, Self::U16 { .. }),
+            Bslz4Dtype::U32 => matches!(self, Self::U32 { .. }),
+            Bslz4Dtype::I32 => matches!(self, Self::I32 { .. }),
+        };
+        if !keep {
+            *self = Self::Empty;
+        }
+    }
+}
+
 /// Device and pinned-host scratch for one pipeline slot, grown on demand and
 /// reused across calls.
 #[derive(Default)]
 struct SlotScratch {
-    u16_dev: Option<CudaSlice<u16>>,
-    u32_dev: Option<CudaSlice<u32>>,
-    i32_dev: Option<CudaSlice<i32>>,
-    /// `f32` device frames.
-    narrow: Option<CudaSlice<f32>>,
-    /// `f64` device frames (used only by `CudaPrecision::F64` with `f64` input).
-    wide: Option<CudaSlice<f64>>,
+    input: TypedInputSlot,
     /// Planar device results, sized for `[I..., σ...]` per frame.
     output: Option<CudaSlice<f64>>,
     /// Compressed Bitshuffle+LZ4 payloads and block descriptors on device.
     comp_dev: Option<CudaSlice<u8>>,
     descs_dev: Option<CudaSlice<u32>>,
     err_dev: Option<CudaSlice<u32>>,
-    pinned_u16: Option<PinnedHostSlice<u16>>,
-    pinned_u32: Option<PinnedHostSlice<u32>>,
-    pinned_i32: Option<PinnedHostSlice<i32>>,
-    /// Pinned host staging for `f32` uploads (including CPU-cast `f64 -> f32`).
-    pinned_f32: Option<PinnedHostSlice<f32>>,
-    /// Pinned host staging for `f64` uploads.
-    pinned_f64: Option<PinnedHostSlice<f64>>,
     /// Pinned host staging for compressed Bitshuffle+LZ4 chunks & descriptors.
     pinned_comp: Option<PinnedHostSlice<u8>>,
     pinned_descs: Option<PinnedHostSlice<u32>>,
     pinned_err: Option<PinnedHostSlice<u32>>,
     /// Pinned host staging for per-frame planar `[I..., σ...]` downloads.
     pinned_out: Option<PinnedHostSlice<f64>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveInputDtype {
-    U16,
-    U32,
-    I32,
-    F32,
-    F64,
-}
-
-impl SlotScratch {
-    /// Drops device and pinned-host input buffers belonging to inactive dtypes
-    /// so a plan reused across multiple dtypes does not retain redundant large
-    /// allocations.
-    fn retain_input_dtype(&mut self, active: ActiveInputDtype) {
-        if active != ActiveInputDtype::U16 {
-            self.u16_dev = None;
-            self.pinned_u16 = None;
-        }
-        if active != ActiveInputDtype::U32 {
-            self.u32_dev = None;
-            self.pinned_u32 = None;
-        }
-        if active != ActiveInputDtype::I32 {
-            self.i32_dev = None;
-            self.pinned_i32 = None;
-        }
-        if active != ActiveInputDtype::F32 {
-            self.narrow = None;
-            self.pinned_f32 = None;
-        }
-        if active != ActiveInputDtype::F64 {
-            self.wide = None;
-            self.pinned_f64 = None;
-        }
-    }
 }
 
 /// Uploads `frames` of element type `X` into `dev_slot` on `stream`.
@@ -1241,97 +1099,22 @@ fn reserve_pinned<'s, X: DeviceRepr + ValidAsZeroBits>(
 /// Copies `slices` (either one contiguous stack slice or per-frame slices) into
 /// `dst`, using Rayon when large enough to saturate host memory bandwidth.
 fn stage_copy<X: Copy + Send + Sync>(slices: &[&[X]], dst: &mut [X], pixels: usize) {
-    if slices.len() == 1 {
-        let src = slices[0];
-        if dst.len() >= PARALLEL_STAGE_THRESHOLD {
-            let chunk = dst
-                .len()
-                .div_ceil(rayon::current_num_threads().max(1))
-                .max(PARALLEL_STAGE_THRESHOLD);
-            dst.par_chunks_mut(chunk)
-                .zip(src.par_chunks(chunk))
-                .for_each(|(d, s)| d.copy_from_slice(s));
-        } else {
-            dst.copy_from_slice(src);
-        }
-    } else if dst.len() >= PARALLEL_STAGE_THRESHOLD {
-        dst.par_chunks_exact_mut(pixels)
-            .zip(slices.par_iter())
-            .for_each(|(d, s)| d.copy_from_slice(s));
-    } else {
-        for (d, s) in dst.chunks_exact_mut(pixels).zip(slices.iter()) {
-            d.copy_from_slice(s);
-        }
-    }
+    stage_slices(slices, dst, pixels, |d, s| d.copy_from_slice(s));
 }
 
 /// Rounds `f64` frames to `f32` (IEEE 754 round-to-nearest-even, matching
 /// `__double2float_rn`) directly into pinned host staging, halving PCIe traffic.
 fn stage_f64_to_f32(slices: &[&[f64]], dst: &mut [f32], pixels: usize) {
-    if slices.len() == 1 {
-        let src = slices[0];
-        if dst.len() >= PARALLEL_STAGE_THRESHOLD {
-            let chunk = dst
-                .len()
-                .div_ceil(rayon::current_num_threads().max(1))
-                .max(PARALLEL_STAGE_THRESHOLD);
-            dst.par_chunks_mut(chunk)
-                .zip(src.par_chunks(chunk))
-                .for_each(|(d, s)| {
-                    for (out, &x) in d.iter_mut().zip(s) {
-                        *out = x as f32;
-                    }
-                });
-        } else {
-            for (out, &x) in dst.iter_mut().zip(src) {
-                *out = x as f32;
-            }
+    stage_slices(slices, dst, pixels, |d, s| {
+        for (out, &x) in d.iter_mut().zip(s) {
+            *out = x as f32;
         }
-    } else if dst.len() >= PARALLEL_STAGE_THRESHOLD {
-        dst.par_chunks_exact_mut(pixels)
-            .zip(slices.par_iter())
-            .for_each(|(d, s)| {
-                for (out, &x) in d.iter_mut().zip(s.iter()) {
-                    *out = x as f32;
-                }
-            });
-    } else {
-        for (d, s) in dst.chunks_exact_mut(pixels).zip(slices.iter()) {
-            for (out, &x) in d.iter_mut().zip(s.iter()) {
-                *out = x as f32;
-            }
-        }
-    }
+    });
 }
 
 /// Loads the kernel variants without and with errors.
 fn both<K>(make: impl Fn(bool) -> Result<K, CudaError>) -> Result<[K; 2], CudaError> {
     Ok([make(false)?, make(true)?])
-}
-
-/// Number of whole frames in `slices`, each of which holds one or more
-/// frames of `pixels` values.
-pub(super) fn frame_count<X>(slices: &[&[X]], pixels: usize) -> Result<usize, CudaError> {
-    slices.iter().try_fold(0, |count, slice| {
-        if slice.is_empty() || !slice.len().is_multiple_of(pixels) {
-            return Err(CudaError::InvalidInput(format!(
-                "CUDA input of {} values is not a whole number of {pixels}-pixel frames",
-                slice.len()
-            )));
-        }
-        Ok(count + slice.len() / pixels)
-    })
-}
-
-/// Number of slices in `frames`.
-fn frames_len(frames: &Frames<'_, '_>) -> usize {
-    match frames {
-        Frames::U16(frames) => frames.len(),
-        Frames::U32(frames) => frames.len(),
-        Frames::I32(frames) => frames.len(),
-        Frames::F32(frames) => frames.len(),
-        Frames::F64(frames) => frames.len(),
-    }
 }
 
 /// Uploaded table and the kernels a public plan launches, by storage type.
@@ -1367,6 +1150,15 @@ pub(super) struct Engine {
     max_batch_frames: usize,
     explicit_budget: bool,
     scratch: Mutex<Scratch>,
+}
+
+/// Execution parameters for [`Engine::run_pipelined`].
+struct PipelineConfig {
+    count: usize,
+    tile: usize,
+    errors: bool,
+    check_bslz4_err: bool,
+    check_budget: bool,
 }
 
 impl Engine {
@@ -1416,6 +1208,96 @@ impl Engine {
         })
     }
 
+    /// Executes a double-buffered two-stream pipeline over `cfg.count` frames in
+    /// tiles of `cfg.tile` frames, synchronizing and draining each completed slot
+    /// before reusing it (and draining remaining in-flight slots at the end).
+    fn run_pipelined(
+        &self,
+        cfg: PipelineConfig,
+        mut enqueue: impl FnMut(
+            &mut SlotScratch,
+            &Arc<CudaStream>,
+            usize,
+            usize,
+        ) -> Result<(), CudaError>,
+        mut drain: impl FnMut(usize, usize, &[f64]),
+    ) -> Result<(), CudaError> {
+        let per_frame = self.bins * (1 + usize::from(cfg.errors));
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = guarded(|| {
+            if cfg.check_budget && self.explicit_budget && cfg.count > cfg.tile {
+                let chunk_frames = cfg.count.min(self.max_batch_frames);
+                let chunk_bytes = chunk_frames.saturating_mul(self.frame_bytes);
+                let (_, total) = self.context().mem_get_info()?;
+                if chunk_bytes > total {
+                    return Err(CudaError::Device(format!(
+                        "CUDA chunk of {chunk_frames} frames ({chunk_bytes} bytes) exceeds \
+                         total device memory ({total} bytes)"
+                    )));
+                }
+            }
+            let mut pending: [Option<(usize, usize)>; 2] = [None, None];
+            let sync_and_drain = |slot: &SlotScratch,
+                                  stream: &Arc<CudaStream>,
+                                  p_first: usize,
+                                  p_end: usize,
+                                  drain: &mut dyn FnMut(usize, usize, &[f64])|
+             -> Result<(), CudaError> {
+                stream.synchronize()?;
+                if cfg.check_bslz4_err {
+                    let err = slot
+                        .pinned_err
+                        .as_ref()
+                        .map_or(Ok(0u32), |p| p.as_slice().map(|s| s[0]))?;
+                    if err != 0 {
+                        return Err(CudaError::InvalidInput(
+                            "corrupt or truncated Bitshuffle/LZ4 compressed block".into(),
+                        ));
+                    }
+                }
+                let len = (p_end - p_first) * per_frame;
+                let pinned = slot
+                    .pinned_out
+                    .as_ref()
+                    .ok_or_else(|| CudaError::Device("missing pinned output".into()))?;
+                drain(p_first, p_end, &pinned.as_slice()?[..len]);
+                Ok(())
+            };
+            for (step, first) in (0..cfg.count).step_by(cfg.tile).enumerate() {
+                let end = (first + cfg.tile).min(cfg.count);
+                let slot_idx = if self.max_batch_frames == 1 {
+                    0
+                } else {
+                    step % 2
+                };
+                let stream = &self.streams[slot_idx];
+                if let Some((p_first, p_end)) = pending[slot_idx].take() {
+                    sync_and_drain(&scratch.slots[slot_idx], stream, p_first, p_end, &mut drain)?;
+                }
+                enqueue(&mut scratch.slots[slot_idx], stream, first, end)?;
+                pending[slot_idx] = Some((first, end));
+            }
+            for (slot_idx, range) in pending.into_iter().enumerate() {
+                if let Some((p_first, p_end)) = range {
+                    sync_and_drain(
+                        &scratch.slots[slot_idx],
+                        &self.streams[slot_idx],
+                        p_first,
+                        p_end,
+                        &mut drain,
+                    )?;
+                }
+            }
+            Ok(())
+        });
+        if outcome.is_err() {
+            settle(&self.streams[0]);
+            settle(&self.streams[1]);
+            *scratch = Scratch::default();
+        }
+        outcome
+    }
+
     /// Integrates frames in double-buffered pinned tiles across two streams,
     /// calling `drain(first_frame, end_frame, pinned_slice)` directly as each
     /// tile finishes (avoiding any intermediate host copy).
@@ -1424,168 +1306,44 @@ impl Engine {
         frames: Frames<'_, '_>,
         stacked: bool,
         errors: bool,
-        mut drain: impl FnMut(usize, usize, &[f64]),
+        drain: impl FnMut(usize, usize, &[f64]),
     ) -> Result<(), CudaError> {
-        let count = match frames {
-            Frames::U16(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::U32(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::I32(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::F32(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::F64(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::U16(frames) => frames.len(),
-            Frames::U32(frames) => frames.len(),
-            Frames::I32(frames) => frames.len(),
-            Frames::F32(frames) => frames.len(),
-            Frames::F64(frames) => frames.len(),
+        let count = if stacked {
+            frames
+                .whole_frame_count(self.pixels)
+                .map_err(CudaError::InvalidInput)?
+        } else {
+            frames.len()
         };
-        if stacked && frames_len(&frames) != 1 {
+        if stacked && frames.len() != 1 {
             return Err(CudaError::InvalidInput(
                 "a CUDA stack must be one slice".into(),
             ));
         }
         let pixels = self.pixels;
-        let stride = 1 + usize::from(errors);
-        let per_frame = self.bins * stride;
         let elem_bytes = match (&self.tables, &frames) {
             (_, Frames::U16(_)) => size_of::<u16>(),
             (Tables::Double { .. }, Frames::F64(_)) => size_of::<f64>(),
             _ => size_of::<f32>(),
         };
         let tile = self.pipeline_tile(count, elem_bytes);
-        {
-            let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-            let outcome = guarded(|| {
-                if self.explicit_budget && count > tile {
-                    let chunk_frames = count.min(self.max_batch_frames);
-                    let chunk_bytes = chunk_frames.saturating_mul(self.frame_bytes);
-                    let (_, total) = self.context().mem_get_info()?;
-                    if chunk_bytes > total {
-                        return Err(CudaError::Device(format!(
-                            "CUDA chunk of {chunk_frames} frames ({chunk_bytes} bytes) exceeds \
-                             total device memory ({total} bytes)"
-                        )));
-                    }
-                }
-                let mut pending: [Option<(usize, usize)>; 2] = [None, None];
-                for (step, first) in (0..count).step_by(tile).enumerate() {
-                    let end = (first + tile).min(count);
-                    let slot_idx = if self.max_batch_frames == 1 {
-                        0
-                    } else {
-                        step % 2
-                    };
-                    let stream = &self.streams[slot_idx];
-                    if let Some((p_first, p_end)) = pending[slot_idx].take() {
-                        stream.synchronize()?;
-                        let len = (p_end - p_first) * per_frame;
-                        let pinned = scratch.slots[slot_idx]
-                            .pinned_out
-                            .as_ref()
-                            .ok_or_else(|| CudaError::Device("missing pinned output".into()))?;
-                        drain(p_first, p_end, &pinned.as_slice()?[..len]);
-                    }
-                    let values = first * pixels..end * pixels;
-                    let tile_frames = match frames {
-                        Frames::U16(frames) if stacked => {
-                            let chunk = &frames[0][values];
-                            self.enqueue_tile(
-                                &mut scratch.slots[slot_idx],
-                                stream,
-                                Frames::U16(std::slice::from_ref(&chunk)),
-                                errors,
-                            )?
-                        }
-                        Frames::U32(frames) if stacked => {
-                            let chunk = &frames[0][values];
-                            self.enqueue_tile(
-                                &mut scratch.slots[slot_idx],
-                                stream,
-                                Frames::U32(std::slice::from_ref(&chunk)),
-                                errors,
-                            )?
-                        }
-                        Frames::I32(frames) if stacked => {
-                            let chunk = &frames[0][values];
-                            self.enqueue_tile(
-                                &mut scratch.slots[slot_idx],
-                                stream,
-                                Frames::I32(std::slice::from_ref(&chunk)),
-                                errors,
-                            )?
-                        }
-                        Frames::F32(frames) if stacked => {
-                            let chunk = &frames[0][values];
-                            self.enqueue_tile(
-                                &mut scratch.slots[slot_idx],
-                                stream,
-                                Frames::F32(std::slice::from_ref(&chunk)),
-                                errors,
-                            )?
-                        }
-                        Frames::F64(frames) if stacked => {
-                            let chunk = &frames[0][values];
-                            self.enqueue_tile(
-                                &mut scratch.slots[slot_idx],
-                                stream,
-                                Frames::F64(std::slice::from_ref(&chunk)),
-                                errors,
-                            )?
-                        }
-                        Frames::U16(frames) => self.enqueue_tile(
-                            &mut scratch.slots[slot_idx],
-                            stream,
-                            Frames::U16(&frames[first..end]),
-                            errors,
-                        )?,
-                        Frames::U32(frames) => self.enqueue_tile(
-                            &mut scratch.slots[slot_idx],
-                            stream,
-                            Frames::U32(&frames[first..end]),
-                            errors,
-                        )?,
-                        Frames::I32(frames) => self.enqueue_tile(
-                            &mut scratch.slots[slot_idx],
-                            stream,
-                            Frames::I32(&frames[first..end]),
-                            errors,
-                        )?,
-                        Frames::F32(frames) => self.enqueue_tile(
-                            &mut scratch.slots[slot_idx],
-                            stream,
-                            Frames::F32(&frames[first..end]),
-                            errors,
-                        )?,
-                        Frames::F64(frames) => self.enqueue_tile(
-                            &mut scratch.slots[slot_idx],
-                            stream,
-                            Frames::F64(&frames[first..end]),
-                            errors,
-                        )?,
-                    };
-                    debug_assert_eq!(tile_frames, end - first);
-                    pending[slot_idx] = Some((first, end));
-                }
-                for (slot_idx, range) in pending.into_iter().enumerate() {
-                    if let Some((p_first, p_end)) = range {
-                        self.streams[slot_idx].synchronize()?;
-                        let len = (p_end - p_first) * per_frame;
-                        let pinned = scratch.slots[slot_idx]
-                            .pinned_out
-                            .as_ref()
-                            .ok_or_else(|| CudaError::Device("missing pinned output".into()))?;
-                        drain(p_first, p_end, &pinned.as_slice()?[..len]);
-                    }
-                }
+        self.run_pipelined(
+            PipelineConfig {
+                count,
+                tile,
+                errors,
+                check_bslz4_err: false,
+                check_budget: true,
+            },
+            |slot, stream, first, end| {
+                let tile_frames = frames.with_tile(stacked, first, end, pixels, |sub| {
+                    self.enqueue_tile(slot, stream, sub, errors)
+                })?;
+                debug_assert_eq!(tile_frames, end - first);
                 Ok(())
-            });
-            if outcome.is_err() {
-                settle(&self.streams[0]);
-                settle(&self.streams[1]);
-                *scratch = Scratch::default();
-            }
-            outcome?;
-        }
-        Ok(())
+            },
+            drain,
+        )
     }
 
     #[allow(clippy::type_complexity)]
@@ -1646,17 +1404,12 @@ impl Engine {
         stacked: bool,
         errors: bool,
     ) -> Result<Vec<(Vec<f64>, Option<Vec<f64>>)>, CudaError> {
-        let count = match frames {
-            Frames::U16(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::U32(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::I32(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::F32(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::F64(frames) if stacked => frame_count(frames, self.pixels)?,
-            Frames::U16(frames) => frames.len(),
-            Frames::U32(frames) => frames.len(),
-            Frames::I32(frames) => frames.len(),
-            Frames::F32(frames) => frames.len(),
-            Frames::F64(frames) => frames.len(),
+        let count = if stacked {
+            frames
+                .whole_frame_count(self.pixels)
+                .map_err(CudaError::InvalidInput)?
+        } else {
+            frames.len()
         };
         let mut out: Vec<Option<(Vec<f64>, Option<Vec<f64>>)>> = vec![None; count];
         let bins = self.bins;
@@ -1714,176 +1467,55 @@ impl Engine {
     ) -> Result<usize, CudaError> {
         let pixels = self.pixels;
         let context = self.context();
-        let count = match frames {
-            Frames::U16(frames) => frame_count(frames, pixels)?,
-            Frames::U32(frames) => frame_count(frames, pixels)?,
-            Frames::I32(frames) => frame_count(frames, pixels)?,
-            Frames::F32(frames) => frame_count(frames, pixels)?,
-            Frames::F64(frames) => frame_count(frames, pixels)?,
-        };
+        let count = frames
+            .whole_frame_count(pixels)
+            .map_err(CudaError::InvalidInput)?;
         let launched = u32::try_from(count)
             .map_err(|_| CudaError::InvalidInput("too many frames in one chunk".into()))?;
         let values = count * pixels;
         let e = usize::from(errors);
         let out_len = count * self.bins * (1 + e);
-        let active_dtype = match (&self.tables, &frames) {
-            (_, Frames::U16(_)) => ActiveInputDtype::U16,
-            (_, Frames::U32(_)) => ActiveInputDtype::U32,
-            (_, Frames::I32(_)) => ActiveInputDtype::I32,
-            (Tables::Double { .. }, Frames::F64(_)) => ActiveInputDtype::F64,
-            (_, Frames::F32(_)) | (Tables::Single { .. }, Frames::F64(_)) => ActiveInputDtype::F32,
-        };
-        slot.retain_input_dtype(active_dtype);
-        let SlotScratch {
-            u16_dev,
-            u32_dev,
-            i32_dev,
-            narrow,
-            wide,
-            output,
-            pinned_u16,
-            pinned_u32,
-            pinned_i32,
-            pinned_f32,
-            pinned_f64,
-            pinned_out,
-            ..
-        } = slot;
-        let output = reserve(stream, output, count * self.bins * 2)?;
-        let pinned_out = reserve_pinned(context, pinned_out, count * self.bins * 2)?;
+        slot.input.retain_for(&self.tables, &frames);
+        let output = reserve(stream, &mut slot.output, count * self.bins * 2)?;
+        let pinned_out = reserve_pinned(context, &mut slot.pinned_out, count * self.bins * 2)?;
         let stage_to_pinned = count > 1;
+        macro_rules! launch_same {
+            ($plan:expr, $kernels:expr, $frames:expr, $accessor:ident) => {{
+                let (dev, pinned) = slot.input.$accessor();
+                let input = upload_same_dtype(
+                    stream,
+                    $frames,
+                    pixels,
+                    values,
+                    dev,
+                    pinned,
+                    stage_to_pinned,
+                )?;
+                $plan.launch(stream, &$kernels[e], input, output, launched)?;
+            }};
+        }
         match (&self.tables, frames) {
-            (Tables::Single { plan, u16, .. }, Frames::U16(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    u16_dev,
-                    pinned_u16,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &u16[e], input, output, launched)?;
+            (Tables::Single { plan, u16, .. }, Frames::U16(f)) => launch_same!(plan, u16, f, u16),
+            (Tables::Single { plan, u32, .. }, Frames::U32(f)) => launch_same!(plan, u32, f, u32),
+            (Tables::Single { plan, i32, .. }, Frames::I32(f)) => launch_same!(plan, i32, f, i32),
+            (Tables::Single { plan, gather, .. }, Frames::F32(f)) => {
+                launch_same!(plan, gather, f, f32)
             }
-            (Tables::Single { plan, u32, .. }, Frames::U32(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    u32_dev,
-                    pinned_u32,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &u32[e], input, output, launched)?;
-            }
-            (Tables::Single { plan, i32, .. }, Frames::I32(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    i32_dev,
-                    pinned_i32,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &i32[e], input, output, launched)?;
-            }
-            (Tables::Single { plan, gather, .. }, Frames::F32(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    narrow,
-                    pinned_f32,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &gather[e], input, output, launched)?;
-            }
-            (Tables::Single { plan, gather, .. }, Frames::F64(frames)) => {
-                let pinned = reserve_pinned(context, pinned_f32, values)?;
-                stage_f64_to_f32(frames, &mut pinned.as_mut_slice()?[..values], pixels);
-                let input = reserve(stream, narrow, values)?;
+            (Tables::Single { plan, gather, .. }, Frames::F64(f)) => {
+                let (dev, pinned_slot) = slot.input.f32();
+                let pinned = reserve_pinned(context, pinned_slot, values)?;
+                stage_f64_to_f32(f, &mut pinned.as_mut_slice()?[..values], pixels);
+                let input = reserve(stream, dev, values)?;
                 let mut dev_dst = input.slice_mut(..values);
                 stream.memcpy_htod(&pinned.as_slice()?[..values], &mut dev_dst)?;
                 plan.launch(stream, &gather[e], input, output, launched)?;
             }
-            (Tables::Double { plan, u16, .. }, Frames::U16(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    u16_dev,
-                    pinned_u16,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &u16[e], input, output, launched)?;
-            }
-            (Tables::Double { plan, u32, .. }, Frames::U32(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    u32_dev,
-                    pinned_u32,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &u32[e], input, output, launched)?;
-            }
-            (Tables::Double { plan, i32, .. }, Frames::I32(frames)) => {
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    i32_dev,
-                    pinned_i32,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &i32[e], input, output, launched)?;
-            }
-            (
-                Tables::Double {
-                    plan,
-                    wide: kernels,
-                    ..
-                },
-                Frames::F64(frames),
-            ) => {
-                *narrow = None;
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    wide,
-                    pinned_f64,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &kernels[e], input, output, launched)?;
-            }
-            (
-                Tables::Double {
-                    plan,
-                    narrow: kernels,
-                    ..
-                },
-                Frames::F32(frames),
-            ) => {
-                *wide = None;
-                let input = upload_same_dtype(
-                    stream,
-                    frames,
-                    pixels,
-                    values,
-                    narrow,
-                    pinned_f32,
-                    stage_to_pinned,
-                )?;
-                plan.launch(stream, &kernels[e], input, output, launched)?;
+            (Tables::Double { plan, u16, .. }, Frames::U16(f)) => launch_same!(plan, u16, f, u16),
+            (Tables::Double { plan, u32, .. }, Frames::U32(f)) => launch_same!(plan, u32, f, u32),
+            (Tables::Double { plan, i32, .. }, Frames::I32(f)) => launch_same!(plan, i32, f, i32),
+            (Tables::Double { plan, wide, .. }, Frames::F64(f)) => launch_same!(plan, wide, f, f64),
+            (Tables::Double { plan, narrow, .. }, Frames::F32(f)) => {
+                launch_same!(plan, narrow, f, f32)
             }
         }
         stream.memcpy_dtoh(
@@ -1898,81 +1530,23 @@ impl Engine {
         chunks: &[&[u8]],
         dtype: Bslz4Dtype,
         errors: bool,
-        mut drain: impl FnMut(usize, usize, &[f64]),
+        drain: impl FnMut(usize, usize, &[f64]),
     ) -> Result<(), CudaError> {
         let count = chunks.len();
-        let stride = 1 + usize::from(errors);
-        let per_frame = self.bins * stride;
         let tile = self.pipeline_tile(count, dtype.elem_bytes());
-        {
-            let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
-            let outcome = guarded(|| {
-                let mut pending: [Option<(usize, usize)>; 2] = [None, None];
-                for (step, first) in (0..count).step_by(tile).enumerate() {
-                    let end = (first + tile).min(count);
-                    let slot_idx = if self.max_batch_frames == 1 {
-                        0
-                    } else {
-                        step % 2
-                    };
-                    let stream = &self.streams[slot_idx];
-                    if let Some((p_first, p_end)) = pending[slot_idx].take() {
-                        stream.synchronize()?;
-                        let err = scratch.slots[slot_idx]
-                            .pinned_err
-                            .as_ref()
-                            .map_or(Ok(0u32), |p| p.as_slice().map(|s| s[0]))?;
-                        if err != 0 {
-                            return Err(CudaError::InvalidInput(
-                                "corrupt or truncated Bitshuffle/LZ4 compressed block".into(),
-                            ));
-                        }
-                        let len = (p_end - p_first) * per_frame;
-                        let pinned = scratch.slots[slot_idx]
-                            .pinned_out
-                            .as_ref()
-                            .ok_or_else(|| CudaError::Device("missing pinned output".into()))?;
-                        drain(p_first, p_end, &pinned.as_slice()?[..len]);
-                    }
-                    self.enqueue_bslz4_tile(
-                        &mut scratch.slots[slot_idx],
-                        stream,
-                        &chunks[first..end],
-                        dtype,
-                        errors,
-                    )?;
-                    pending[slot_idx] = Some((first, end));
-                }
-                for (slot_idx, range) in pending.into_iter().enumerate() {
-                    if let Some((p_first, p_end)) = range {
-                        self.streams[slot_idx].synchronize()?;
-                        let err = scratch.slots[slot_idx]
-                            .pinned_err
-                            .as_ref()
-                            .map_or(Ok(0u32), |p| p.as_slice().map(|s| s[0]))?;
-                        if err != 0 {
-                            return Err(CudaError::InvalidInput(
-                                "corrupt or truncated Bitshuffle/LZ4 compressed block".into(),
-                            ));
-                        }
-                        let len = (p_end - p_first) * per_frame;
-                        let pinned = scratch.slots[slot_idx]
-                            .pinned_out
-                            .as_ref()
-                            .ok_or_else(|| CudaError::Device("missing pinned output".into()))?;
-                        drain(p_first, p_end, &pinned.as_slice()?[..len]);
-                    }
-                }
-                Ok(())
-            });
-            if outcome.is_err() {
-                settle(&self.streams[0]);
-                settle(&self.streams[1]);
-                *scratch = Scratch::default();
-            }
-            outcome?;
-        }
-        Ok(())
+        self.run_pipelined(
+            PipelineConfig {
+                count,
+                tile,
+                errors,
+                check_bslz4_err: true,
+                check_budget: false,
+            },
+            |slot, stream, first, end| {
+                self.enqueue_bslz4_tile(slot, stream, &chunks[first..end], dtype, errors)
+            },
+            drain,
+        )
     }
 
     /// Decompresses raw Bitshuffle+LZ4 HDF5 chunks on the GPU and integrates
@@ -2037,179 +1611,28 @@ impl Engine {
     ) -> Result<(), CudaError> {
         let pixels = self.pixels;
         let elem_bytes = dtype.elem_bytes();
-        let expected_uncomp = pixels * elem_bytes;
         let count = chunks.len();
         let launched = u32::try_from(count)
             .map_err(|_| CudaError::InvalidInput("too many frames in one chunk".into()))?;
-        let total_comp: usize = chunks.iter().map(|c| c.len()).sum();
-        if total_comp > u32::MAX as usize {
-            return Err(CudaError::InvalidInput(
-                "compressed tile exceeds 4 GiB".into(),
-            ));
-        }
 
         // Pre-scan Bitshuffle+LZ4 block headers (~10 us per Eiger 9M frame).
-        let mut descs: Vec<u32> = Vec::with_capacity(count * (expected_uncomp / 8192 + 2) * 4);
-        let mut max_block_bytes: u32 = 0;
-        let mut base_off: u32 = 0;
-        let u32_overflow =
-            || CudaError::InvalidInput("Bitshuffle/LZ4 offset exceeds 32-bit range".into());
-        for (frame_idx, chunk) in chunks.iter().enumerate() {
-            if chunk.len() < 12 {
-                return Err(CudaError::InvalidInput(
-                    "Bitshuffle/LZ4 chunk shorter than 12-byte header".into(),
-                ));
-            }
-            let uncomp_bytes = u64::from_be_bytes(chunk[0..8].try_into().unwrap()) as usize;
-            if uncomp_bytes != expected_uncomp {
-                return Err(CudaError::InvalidInput(format!(
-                    "Bitshuffle/LZ4 chunk uncompressed size {uncomp_bytes} does not match \
-                     plan frame size {expected_uncomp} bytes"
-                )));
-            }
-            let raw_block = u32::from_be_bytes(chunk[8..12].try_into().unwrap()) as usize;
-            let block_bytes = if raw_block == 0 { 8192 } else { raw_block };
-            if block_bytes == 0
-                || block_bytes > 49_152
-                || !block_bytes.is_multiple_of(8 * elem_bytes)
-            {
-                return Err(CudaError::InvalidInput(format!(
-                    "unsupported Bitshuffle/LZ4 block size {block_bytes} bytes"
-                )));
-            }
-            let block_bytes_u32 = u32::try_from(block_bytes).map_err(|_| u32_overflow())?;
-            max_block_bytes = max_block_bytes.max(block_bytes_u32);
-            let max_full_comp = block_bytes + block_bytes / 255 + 16;
-            let block_elems = block_bytes / elem_bytes;
-            let n_full = pixels / block_elems;
-            let rem_elems = pixels % block_elems;
-            let rem_comp_elems = (rem_elems / 8) * 8;
-            let tail_raw_elems = rem_elems % 8;
-            let frame_dst = frame_idx * pixels;
+        let Bslz4Tile {
+            descs,
+            total_comp,
+            max_block_bytes,
+        } = parse_bslz4_tile(chunks, pixels, elem_bytes, 49_152)
+            .map_err(CudaError::InvalidInput)?;
 
-            let mut off = 12usize;
-            for b in 0..n_full {
-                if off.checked_add(4).is_none_or(|end| end > chunk.len()) {
-                    return Err(CudaError::InvalidInput(
-                        "truncated Bitshuffle/LZ4 block header".into(),
-                    ));
-                }
-                let comp_len = u32::from_be_bytes(chunk[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
-                if comp_len > max_full_comp {
-                    return Err(CudaError::InvalidInput(format!(
-                        "Bitshuffle/LZ4 compressed block length {comp_len} exceeds LZ4 bound {max_full_comp}"
-                    )));
-                }
-                if off
-                    .checked_add(comp_len)
-                    .is_none_or(|end| end > chunk.len())
-                {
-                    return Err(CudaError::InvalidInput(
-                        "truncated Bitshuffle/LZ4 block payload".into(),
-                    ));
-                }
-                let src_off = base_off
-                    .checked_add(u32::try_from(off).map_err(|_| u32_overflow())?)
-                    .ok_or_else(u32_overflow)?;
-                let comp_len_u32 = u32::try_from(comp_len).map_err(|_| u32_overflow())?;
-                let dst_off =
-                    u32::try_from(frame_dst + b * block_elems).map_err(|_| u32_overflow())?;
-                descs.push(src_off);
-                descs.push(comp_len_u32);
-                descs.push(dst_off);
-                descs.push(block_bytes_u32);
-                off += comp_len;
-            }
-            if rem_comp_elems > 0 {
-                if off.checked_add(4).is_none_or(|end| end > chunk.len()) {
-                    return Err(CudaError::InvalidInput(
-                        "truncated Bitshuffle/LZ4 partial block header".into(),
-                    ));
-                }
-                let comp_len = u32::from_be_bytes(chunk[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
-                let rem_bytes = rem_comp_elems * elem_bytes;
-                let max_rem_comp = rem_bytes + rem_bytes / 255 + 16;
-                if comp_len > max_rem_comp {
-                    return Err(CudaError::InvalidInput(format!(
-                        "Bitshuffle/LZ4 partial compressed block length {comp_len} exceeds LZ4 bound {max_rem_comp}"
-                    )));
-                }
-                if off
-                    .checked_add(comp_len)
-                    .is_none_or(|end| end > chunk.len())
-                {
-                    return Err(CudaError::InvalidInput(
-                        "truncated Bitshuffle/LZ4 partial block payload".into(),
-                    ));
-                }
-                let src_off = base_off
-                    .checked_add(u32::try_from(off).map_err(|_| u32_overflow())?)
-                    .ok_or_else(u32_overflow)?;
-                let comp_len_u32 = u32::try_from(comp_len).map_err(|_| u32_overflow())?;
-                let dst_off =
-                    u32::try_from(frame_dst + n_full * block_elems).map_err(|_| u32_overflow())?;
-                let rem_bytes_u32 = u32::try_from(rem_bytes).map_err(|_| u32_overflow())?;
-                descs.push(src_off);
-                descs.push(comp_len_u32);
-                descs.push(dst_off);
-                descs.push(rem_bytes_u32);
-                off += comp_len;
-            }
-            if tail_raw_elems > 0 {
-                let raw_bytes = tail_raw_elems * elem_bytes;
-                if off
-                    .checked_add(raw_bytes)
-                    .is_none_or(|end| end > chunk.len())
-                {
-                    return Err(CudaError::InvalidInput(
-                        "truncated Bitshuffle/LZ4 tail bytes".into(),
-                    ));
-                }
-                let src_off = base_off
-                    .checked_add(u32::try_from(off).map_err(|_| u32_overflow())?)
-                    .ok_or_else(u32_overflow)?;
-                let raw_bytes_u32 = u32::try_from(raw_bytes).map_err(|_| u32_overflow())?;
-                let dst_off = u32::try_from(frame_dst + n_full * block_elems + rem_comp_elems)
-                    .map_err(|_| u32_overflow())?;
-                descs.push(src_off);
-                descs.push(0x8000_0000 | raw_bytes_u32);
-                descs.push(dst_off);
-                descs.push(raw_bytes_u32);
-            }
-            base_off = base_off
-                .checked_add(u32::try_from(chunk.len()).map_err(|_| u32_overflow())?)
-                .ok_or_else(u32_overflow)?;
-        }
-
-        let n_blocks = u32::try_from(descs.len() / 4).map_err(|_| u32_overflow())?;
+        let n_blocks = u32::try_from(descs.len() / 4).map_err(|_| {
+            CudaError::InvalidInput("Bitshuffle/LZ4 offset exceeds 32-bit range".into())
+        })?;
         let values = count * pixels;
         let e = usize::from(errors);
         let out_len = count * self.bins * (1 + e);
         let context = self.context();
+        slot.input.retain_for_bslz4(dtype);
 
-        slot.retain_input_dtype(match dtype {
-            Bslz4Dtype::U16 => ActiveInputDtype::U16,
-            Bslz4Dtype::U32 => ActiveInputDtype::U32,
-            Bslz4Dtype::I32 => ActiveInputDtype::I32,
-        });
-        let SlotScratch {
-            u16_dev,
-            u32_dev,
-            i32_dev,
-            output,
-            comp_dev,
-            descs_dev,
-            err_dev,
-            pinned_comp,
-            pinned_descs,
-            pinned_err,
-            pinned_out,
-            ..
-        } = slot;
-
-        let pinned_c = reserve_pinned(context, pinned_comp, total_comp.max(1))?;
+        let pinned_c = reserve_pinned(context, &mut slot.pinned_comp, total_comp.max(1))?;
         {
             let dst = &mut pinned_c.as_mut_slice()?[..total_comp];
             if total_comp >= PARALLEL_STAGE_THRESHOLD && chunks.len() > 1 {
@@ -2232,16 +1655,16 @@ impl Engine {
                 }
             }
         }
-        let pinned_d = reserve_pinned(context, pinned_descs, descs.len().max(1))?;
+        let pinned_d = reserve_pinned(context, &mut slot.pinned_descs, descs.len().max(1))?;
         pinned_d.as_mut_slice()?[..descs.len()].copy_from_slice(&descs);
-        let pinned_e = reserve_pinned(context, pinned_err, 1)?;
+        let pinned_e = reserve_pinned(context, &mut slot.pinned_err, 1)?;
         pinned_e.as_mut_slice()?[0] = 0;
 
-        let comp_buf = reserve(stream, comp_dev, total_comp.max(1))?;
-        let descs_buf = reserve(stream, descs_dev, descs.len().max(1))?;
-        let err_buf = reserve(stream, err_dev, 1)?;
-        let output = reserve(stream, output, count * self.bins * 2)?;
-        let pinned_out = reserve_pinned(context, pinned_out, count * self.bins * 2)?;
+        let comp_buf = reserve(stream, &mut slot.comp_dev, total_comp.max(1))?;
+        let descs_buf = reserve(stream, &mut slot.descs_dev, descs.len().max(1))?;
+        let err_buf = reserve(stream, &mut slot.err_dev, 1)?;
+        let output = reserve(stream, &mut slot.output, count * self.bins * 2)?;
+        let pinned_out = reserve_pinned(context, &mut slot.pinned_out, count * self.bins * 2)?;
 
         let mut comp_dst = comp_buf.slice_mut(..total_comp);
         stream.memcpy_htod(&pinned_c.as_slice()?[..total_comp], &mut comp_dst)?;
@@ -2259,78 +1682,39 @@ impl Engine {
         let descs_view = descs_buf.slice(..descs.len());
         let mut err_view = err_buf.slice_mut(..1);
 
+        macro_rules! decode_and_launch {
+            ($plan:expr, $kernels:expr, $decode_fn:expr, $accessor:ident) => {{
+                let (dev_slot, _) = slot.input.$accessor();
+                let input = reserve(stream, dev_slot, values)?;
+                let mut out_px = input.slice_mut(..values);
+                let mut launch = stream.launch_builder($decode_fn);
+                launch
+                    .arg(&comp_view)
+                    .arg(&descs_view)
+                    .arg(&mut out_px)
+                    .arg(&mut err_view);
+                unsafe { launch.launch(decode_cfg)? };
+                $plan.launch(stream, &$kernels[e], input, output, launched)?;
+            }};
+        }
         match (&self.tables, dtype) {
             (Tables::Single { plan, u16, .. }, Bslz4Dtype::U16) => {
-                let input = reserve(stream, u16_dev, values)?;
-                let mut out_px = input.slice_mut(..values);
-                let mut launch = stream.launch_builder(&self.decode_u16);
-                launch
-                    .arg(&comp_view)
-                    .arg(&descs_view)
-                    .arg(&mut out_px)
-                    .arg(&mut err_view);
-                unsafe { launch.launch(decode_cfg)? };
-                plan.launch(stream, &u16[e], input, output, launched)?;
+                decode_and_launch!(plan, u16, &self.decode_u16, u16);
             }
             (Tables::Single { plan, u32, .. }, Bslz4Dtype::U32) => {
-                let input = reserve(stream, u32_dev, values)?;
-                let mut out_px = input.slice_mut(..values);
-                let mut launch = stream.launch_builder(&self.decode_u32);
-                launch
-                    .arg(&comp_view)
-                    .arg(&descs_view)
-                    .arg(&mut out_px)
-                    .arg(&mut err_view);
-                unsafe { launch.launch(decode_cfg)? };
-                plan.launch(stream, &u32[e], input, output, launched)?;
+                decode_and_launch!(plan, u32, &self.decode_u32, u32);
             }
             (Tables::Single { plan, i32, .. }, Bslz4Dtype::I32) => {
-                let input = reserve(stream, i32_dev, values)?;
-                let mut out_px = input.slice_mut(..values);
-                let mut launch = stream.launch_builder(&self.decode_u32);
-                launch
-                    .arg(&comp_view)
-                    .arg(&descs_view)
-                    .arg(&mut out_px)
-                    .arg(&mut err_view);
-                unsafe { launch.launch(decode_cfg)? };
-                plan.launch(stream, &i32[e], input, output, launched)?;
+                decode_and_launch!(plan, i32, &self.decode_u32, i32);
             }
             (Tables::Double { plan, u16, .. }, Bslz4Dtype::U16) => {
-                let input = reserve(stream, u16_dev, values)?;
-                let mut out_px = input.slice_mut(..values);
-                let mut launch = stream.launch_builder(&self.decode_u16);
-                launch
-                    .arg(&comp_view)
-                    .arg(&descs_view)
-                    .arg(&mut out_px)
-                    .arg(&mut err_view);
-                unsafe { launch.launch(decode_cfg)? };
-                plan.launch(stream, &u16[e], input, output, launched)?;
+                decode_and_launch!(plan, u16, &self.decode_u16, u16);
             }
             (Tables::Double { plan, u32, .. }, Bslz4Dtype::U32) => {
-                let input = reserve(stream, u32_dev, values)?;
-                let mut out_px = input.slice_mut(..values);
-                let mut launch = stream.launch_builder(&self.decode_u32);
-                launch
-                    .arg(&comp_view)
-                    .arg(&descs_view)
-                    .arg(&mut out_px)
-                    .arg(&mut err_view);
-                unsafe { launch.launch(decode_cfg)? };
-                plan.launch(stream, &u32[e], input, output, launched)?;
+                decode_and_launch!(plan, u32, &self.decode_u32, u32);
             }
             (Tables::Double { plan, i32, .. }, Bslz4Dtype::I32) => {
-                let input = reserve(stream, i32_dev, values)?;
-                let mut out_px = input.slice_mut(..values);
-                let mut launch = stream.launch_builder(&self.decode_u32);
-                launch
-                    .arg(&comp_view)
-                    .arg(&descs_view)
-                    .arg(&mut out_px)
-                    .arg(&mut err_view);
-                unsafe { launch.launch(decode_cfg)? };
-                plan.launch(stream, &i32[e], input, output, launched)?;
+                decode_and_launch!(plan, i32, &self.decode_u32, i32);
             }
         }
         stream.memcpy_dtoh(&err_buf.slice(..1), &mut pinned_e.as_mut_slice()?[..1])?;
@@ -2353,19 +1737,13 @@ fn build_engine(
     let stream1 = guarded(|| Ok(cuda.context.new_stream()?))?;
     let streams = [Arc::clone(&cuda.stream), stream1];
     let precision = options.precision();
-    let layout = if allow_subwarp
-        && table.entries as usize <= bins.saturating_mul(THREAD_MAX_ENTRIES_PER_BIN)
-    {
-        Layout::Thread
-    } else if allow_subwarp
-        && table.entries as usize <= bins.saturating_mul(SUBWARP_MAX_ENTRIES_PER_BIN)
-    {
-        Layout::SubWarp
-    } else if table.entries as usize <= bins.saturating_mul(WARP_MAX_ENTRIES_PER_BIN) {
-        Layout::Warp
-    } else {
-        Layout::Block
-    };
+    let layout = choose_layout(
+        table.entries,
+        table.bins,
+        allow_subwarp,
+        THREAD_MAX_ENTRIES_PER_BIN,
+        LayoutRounding::ExactProduct,
+    );
     let tables = match precision {
         CudaPrecision::F32 | CudaPrecision::F32Compensated => {
             let plan = cuda.upload(table, [1.0_f32], encode_f32)?;

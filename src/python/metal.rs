@@ -5,20 +5,20 @@ use std::ffi::c_int;
 use std::sync::Mutex;
 
 use numpy::{
-    Element, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
-    PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
+    Element, PyArrayDescrMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray,
+    PyUntypedArrayMethods,
 };
-use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
+use super::gpu;
 use super::results::PyIntegrationResult;
 use crate::integration::{
-    Bslz4Dtype, Fixed1dResult, Fixed2dResult, Integrator, Metal1dOptions, Metal1dPlan, Metal2dPlan,
-    MetalError, MetalPixel, MetalPrecision, MetalSharedBytes, metal_info,
+    Integrator, Metal1dOptions, Metal1dPlan, Metal2dPlan, MetalError, MetalPixel, MetalPrecision,
+    MetalSharedBytes, metal_info,
 };
 
 create_exception!(
@@ -44,28 +44,19 @@ fn metal_error(error: MetalError) -> PyErr {
     }
 }
 
-fn to_python(result: Fixed1dResult) -> PyIntegrationResult {
-    PyIntegrationResult {
-        radial: Some(result.radial),
-        azimuthal: None,
-        intensity: result.intensity,
-        errors: result.errors,
-        azimuthal_std: None,
-        n_radial: None,
-        n_azimuthal: None,
+fn metal_options(
+    precision: &str,
+    device: usize,
+    max_batch_bytes: Option<usize>,
+) -> PyResult<Metal1dOptions> {
+    let precision: MetalPrecision = precision.parse().map_err(metal_error)?;
+    let mut options = Metal1dOptions::new()
+        .with_precision(precision)
+        .with_device(device);
+    if let Some(bytes) = max_batch_bytes {
+        options = options.with_max_batch_bytes(bytes);
     }
-}
-
-fn to_python_2d(result: Fixed2dResult) -> PyIntegrationResult {
-    PyIntegrationResult {
-        radial: result.radial,
-        azimuthal: result.azimuthal,
-        intensity: result.intensity,
-        errors: result.errors,
-        azimuthal_std: None,
-        n_radial: Some(result.n_radial),
-        n_azimuthal: Some(result.n_azimuthal),
-    }
+    Ok(options)
 }
 
 pub(crate) fn prepare(
@@ -77,13 +68,7 @@ pub(crate) fn prepare(
     device: usize,
     max_batch_bytes: Option<usize>,
 ) -> PyResult<PyMetal1dPlan> {
-    let precision: MetalPrecision = precision.parse().map_err(metal_error)?;
-    let mut options = Metal1dOptions::new()
-        .with_precision(precision)
-        .with_device(device);
-    if let Some(bytes) = max_batch_bytes {
-        options = options.with_max_batch_bytes(bytes);
-    }
+    let options = metal_options(precision, device, max_batch_bytes)?;
     let plan = py
         .detach(|| integrator.prepare_metal1d(shape, n_points, &options))
         .map_err(metal_error)?;
@@ -102,13 +87,7 @@ pub(crate) fn prepare_2d(
     device: usize,
     max_batch_bytes: Option<usize>,
 ) -> PyResult<PyMetal2dPlan> {
-    let precision: MetalPrecision = precision.parse().map_err(metal_error)?;
-    let mut options = Metal1dOptions::new()
-        .with_precision(precision)
-        .with_device(device);
-    if let Some(bytes) = max_batch_bytes {
-        options = options.with_max_batch_bytes(bytes);
-    }
+    let options = metal_options(precision, device, max_batch_bytes)?;
     let plan = py
         .detach(|| {
             integrator.prepare_metal2d(shape, n_radial, n_azimuthal, azimuthal_range, &options)
@@ -210,40 +189,226 @@ fn check_3d_array<'py, T: Element>(
     Ok(arr)
 }
 
-fn parse_bslz4_dtype(dtype: &str) -> PyResult<Bslz4Dtype> {
-    match dtype {
-        "uint16" | "u16" => Ok(Bslz4Dtype::U16),
-        "uint32" | "u32" => Ok(Bslz4Dtype::U32),
-        "int32" | "i32" => Ok(Bslz4Dtype::I32),
-        _ => Err(PyValueError::new_err(format!(
-            "unsupported bslz4 dtype {dtype:?}; expected \"uint16\", \"uint32\" or \"int32\""
-        ))),
-    }
-}
-
-fn collect_bslz4_buffers(obj: &Bound<'_, PyAny>) -> PyResult<Vec<PyBuffer<u8>>> {
-    let mut bufs = Vec::new();
-    for item in obj.try_iter()? {
-        let item = item?;
-        let buf = PyBuffer::<u8>::get(&item)?;
-        if !buf.is_c_contiguous() {
-            return Err(PyValueError::new_err(
-                "bslz4 chunk must be contiguous bytes",
-            ));
+macro_rules! dispatch_metal_dtype {
+    ($dtype:expr, $call:ident $(, $arg:expr)*) => {
+        match $dtype {
+            ArrayDtype::F64 => $call::<f64>($($arg),*),
+            ArrayDtype::F32 => $call::<f32>($($arg),*),
+            ArrayDtype::U16 => $call::<u16>($($arg),*),
+            ArrayDtype::U32 => $call::<u32>($($arg),*),
+            ArrayDtype::I32 => $call::<i32>($($arg),*),
         }
-        bufs.push(buf);
-    }
-    Ok(bufs)
+    };
 }
 
-fn pybuffer_slice(buf: &PyBuffer<u8>) -> &[u8] {
-    let len = buf.len_bytes();
-    if len == 0 {
-        &[]
+/// Validates and extracts a homogeneous list/tuple of 2D NumPy arrays for Metal batch calls.
+fn extract_metal_batch_list<'py>(
+    images: &Bound<'py, PyAny>,
+    method_name: &str,
+) -> PyResult<Option<(ArrayDtype, Vec<Bound<'py, PyAny>>)>> {
+    let items: Vec<Bound<'py, PyAny>> = if let Ok(list) = images.cast::<PyList>() {
+        list.iter().collect()
+    } else if let Ok(tuple) = images.cast::<PyTuple>() {
+        tuple.iter().collect()
     } else {
-        // SAFETY: `buf` is C-contiguous and remains alive for the lifetime of the borrow.
-        unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<u8>(), len) }
+        return Err(PyTypeError::new_err(
+            "images must be a 3D numpy array or a list/tuple of 2D numpy arrays",
+        ));
+    };
+    if items.is_empty() {
+        return Ok(None);
     }
+    let first = items[0]
+        .cast::<PyUntypedArray>()
+        .map_err(|_| PyTypeError::new_err("each frame must be a 2D numpy array"))?;
+    let dt = array_dtype(first)?;
+    for item in &items[1..] {
+        let u = item
+            .cast::<PyUntypedArray>()
+            .map_err(|_| PyTypeError::new_err("each frame must be a 2D numpy array"))?;
+        if array_dtype(u)? != dt {
+            return Err(PyTypeError::new_err(format!(
+                "mixed dtypes in one {method_name} call"
+            )));
+        }
+    }
+    Ok(Some((dt, items)))
+}
+
+trait MetalPlanDispatch {
+    type Output: Into<PyIntegrationResult> + Send;
+    fn plan_shape(&self) -> (usize, usize);
+    fn call_frame<P: MetalPixel>(
+        &self,
+        slice: &[P],
+        errors: bool,
+    ) -> Result<Self::Output, MetalError>;
+    fn call_stack<P: MetalPixel>(
+        &self,
+        slice: &[P],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, MetalError>;
+    fn call_frames<P: MetalPixel>(
+        &self,
+        slices: &[&[P]],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, MetalError>;
+}
+
+impl MetalPlanDispatch for Metal1dPlan {
+    type Output = crate::integration::Fixed1dResult;
+    fn plan_shape(&self) -> (usize, usize) {
+        self.shape()
+    }
+    fn call_frame<P: MetalPixel>(
+        &self,
+        slice: &[P],
+        errors: bool,
+    ) -> Result<Self::Output, MetalError> {
+        self.integrate_frame(slice, errors)
+    }
+    fn call_stack<P: MetalPixel>(
+        &self,
+        slice: &[P],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, MetalError> {
+        self.integrate_stack(slice, errors)
+    }
+    fn call_frames<P: MetalPixel>(
+        &self,
+        slices: &[&[P]],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, MetalError> {
+        self.integrate_frames(slices, errors)
+    }
+}
+
+impl MetalPlanDispatch for Metal2dPlan {
+    type Output = crate::integration::Fixed2dResult;
+    fn plan_shape(&self) -> (usize, usize) {
+        self.shape()
+    }
+    fn call_frame<P: MetalPixel>(
+        &self,
+        slice: &[P],
+        errors: bool,
+    ) -> Result<Self::Output, MetalError> {
+        self.integrate_frame(slice, errors)
+    }
+    fn call_stack<P: MetalPixel>(
+        &self,
+        slice: &[P],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, MetalError> {
+        self.integrate_stack(slice, errors)
+    }
+    fn call_frames<P: MetalPixel>(
+        &self,
+        slices: &[&[P]],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, MetalError> {
+        self.integrate_frames(slices, errors)
+    }
+}
+
+fn run_frame_typed<P: MetalPixel + Element>(
+    plan: &(impl MetalPlanDispatch + Sync),
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    errors: bool,
+) -> PyResult<PyIntegrationResult> {
+    let arr = check_2d_array::<P>(obj, plan.plan_shape())?;
+    let slice = arr.as_slice()?;
+    let res = py
+        .detach(|| plan.call_frame(slice, errors))
+        .map_err(metal_error)?;
+    Ok(res.into())
+}
+
+fn run_stack_typed<P: MetalPixel + Element>(
+    plan: &(impl MetalPlanDispatch + Sync),
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    errors: bool,
+) -> PyResult<Vec<PyIntegrationResult>> {
+    let arr = check_3d_array::<P>(obj, plan.plan_shape())?;
+    let slice = arr.as_slice()?;
+    let results = py
+        .detach(|| plan.call_stack(slice, errors))
+        .map_err(metal_error)?;
+    Ok(results.into_iter().map(Into::into).collect())
+}
+
+fn run_list_typed<P: MetalPixel + Element>(
+    plan: &(impl MetalPlanDispatch + Sync),
+    py: Python<'_>,
+    items: &[Bound<'_, PyAny>],
+    errors: bool,
+) -> PyResult<Vec<PyIntegrationResult>> {
+    let arrays: Vec<PyReadonlyArray2<'_, P>> = items
+        .iter()
+        .map(|item| check_2d_array::<P>(item, plan.plan_shape()))
+        .collect::<PyResult<_>>()?;
+    let slices: Vec<&[P]> = arrays
+        .iter()
+        .map(|a| a.as_slice().map_err(PyErr::from))
+        .collect::<PyResult<_>>()?;
+    let results = py
+        .detach(|| plan.call_frames(&slices, errors))
+        .map_err(metal_error)?;
+    Ok(results.into_iter().map(Into::into).collect())
+}
+
+fn run_metal_frame<D: MetalPlanDispatch + Sync>(
+    plan: &D,
+    py: Python<'_>,
+    image: &Bound<'_, PyAny>,
+    errors: bool,
+) -> PyResult<PyIntegrationResult> {
+    let untyped = image
+        .cast::<PyUntypedArray>()
+        .map_err(|_| PyTypeError::new_err("image must be a 2D numpy array"))?;
+    let dt = array_dtype(untyped)?;
+    dispatch_metal_dtype!(dt, run_frame_typed, plan, py, image, errors)
+}
+
+fn run_metal_batch<D: MetalPlanDispatch + Sync>(
+    plan: &D,
+    py: Python<'_>,
+    images: &Bound<'_, PyAny>,
+    errors: bool,
+    method_name: &str,
+) -> PyResult<Vec<PyIntegrationResult>> {
+    if let Ok(untyped) = images.cast::<PyUntypedArray>() {
+        let dt = array_dtype(untyped)?;
+        return dispatch_metal_dtype!(dt, run_stack_typed, plan, py, images, errors);
+    }
+    let Some((dt, items)) = extract_metal_batch_list(images, method_name)? else {
+        return Ok(Vec::new());
+    };
+    dispatch_metal_dtype!(dt, run_list_typed, plan, py, &items, errors)
+}
+
+fn run_metal_stack_into<P: MetalPixel + Element>(
+    plan: &Metal2dPlan,
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    errors: bool,
+) -> PyResult<Py<PyAny>> {
+    let arr = check_3d_array::<P>(obj, plan.shape())?;
+    let n_frames = arr.shape()[0];
+    let slice = arr.as_slice()?;
+    gpu::alloc_2d_stack_output(
+        py,
+        n_frames,
+        plan.n_azimuthal(),
+        plan.n_radial(),
+        errors,
+        |i_slice, e_slice| {
+            py.detach(|| plan.integrate_stack_into(slice, i_slice, e_slice))
+                .map_err(metal_error)
+        },
+    )
 }
 
 #[pyclass(name = "_MetalSharedBuffer")]
@@ -316,56 +481,6 @@ pub struct PyMetal1dPlan {
     plan: Metal1dPlan,
 }
 
-impl PyMetal1dPlan {
-    fn run_frame_typed<P: MetalPixel + Element>(
-        &self,
-        py: Python<'_>,
-        obj: &Bound<'_, PyAny>,
-        errors: bool,
-    ) -> PyResult<PyIntegrationResult> {
-        let arr = check_2d_array::<P>(obj, self.plan.shape())?;
-        let slice = arr.as_slice()?;
-        let res = py
-            .detach(|| self.plan.integrate_frame(slice, errors))
-            .map_err(metal_error)?;
-        Ok(to_python(res))
-    }
-
-    fn run_stack_typed<P: MetalPixel + Element>(
-        &self,
-        py: Python<'_>,
-        obj: &Bound<'_, PyAny>,
-        errors: bool,
-    ) -> PyResult<Vec<PyIntegrationResult>> {
-        let arr = check_3d_array::<P>(obj, self.plan.shape())?;
-        let slice = arr.as_slice()?;
-        let results = py
-            .detach(|| self.plan.integrate_stack(slice, errors))
-            .map_err(metal_error)?;
-        Ok(results.into_iter().map(to_python).collect())
-    }
-
-    fn run_list_typed<P: MetalPixel + Element>(
-        &self,
-        py: Python<'_>,
-        items: &[Bound<'_, PyAny>],
-        errors: bool,
-    ) -> PyResult<Vec<PyIntegrationResult>> {
-        let arrays: Vec<PyReadonlyArray2<'_, P>> = items
-            .iter()
-            .map(|item| check_2d_array::<P>(item, self.plan.shape()))
-            .collect::<PyResult<_>>()?;
-        let slices: Vec<&[P]> = arrays
-            .iter()
-            .map(|a| a.as_slice().map_err(PyErr::from))
-            .collect::<PyResult<_>>()?;
-        let results = py
-            .detach(|| self.plan.integrate_frames(&slices, errors))
-            .map_err(metal_error)?;
-        Ok(results.into_iter().map(to_python).collect())
-    }
-}
-
 #[pymethods]
 impl PyMetal1dPlan {
     #[getter]
@@ -408,16 +523,7 @@ impl PyMetal1dPlan {
         image: &Bound<'_, PyAny>,
         errors: bool,
     ) -> PyResult<PyIntegrationResult> {
-        let untyped = image
-            .cast::<PyUntypedArray>()
-            .map_err(|_| PyTypeError::new_err("image must be a 2D numpy array"))?;
-        match array_dtype(untyped)? {
-            ArrayDtype::F64 => self.run_frame_typed::<f64>(py, image, errors),
-            ArrayDtype::F32 => self.run_frame_typed::<f32>(py, image, errors),
-            ArrayDtype::U16 => self.run_frame_typed::<u16>(py, image, errors),
-            ArrayDtype::U32 => self.run_frame_typed::<u32>(py, image, errors),
-            ArrayDtype::I32 => self.run_frame_typed::<i32>(py, image, errors),
-        }
+        run_metal_frame(&self.plan, py, image, errors)
     }
 
     #[pyo3(signature = (images, *, errors=false))]
@@ -427,46 +533,7 @@ impl PyMetal1dPlan {
         images: &Bound<'_, PyAny>,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        if let Ok(untyped) = images.cast::<PyUntypedArray>() {
-            return match array_dtype(untyped)? {
-                ArrayDtype::F64 => self.run_stack_typed::<f64>(py, images, errors),
-                ArrayDtype::F32 => self.run_stack_typed::<f32>(py, images, errors),
-                ArrayDtype::U16 => self.run_stack_typed::<u16>(py, images, errors),
-                ArrayDtype::U32 => self.run_stack_typed::<u32>(py, images, errors),
-                ArrayDtype::I32 => self.run_stack_typed::<i32>(py, images, errors),
-            };
-        }
-        let items: Vec<Bound<'_, PyAny>> = if let Ok(list) = images.cast::<PyList>() {
-            list.iter().collect()
-        } else if let Ok(tuple) = images.cast::<PyTuple>() {
-            tuple.iter().collect()
-        } else {
-            return Err(PyTypeError::new_err(
-                "images must be a 3D numpy array or a list/tuple of 2D numpy arrays",
-            ));
-        };
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let first = items[0]
-            .cast::<PyUntypedArray>()
-            .map_err(|_| PyTypeError::new_err("each frame must be a 2D numpy array"))?;
-        let dt = array_dtype(first)?;
-        for item in &items[1..] {
-            let u = item
-                .cast::<PyUntypedArray>()
-                .map_err(|_| PyTypeError::new_err("each frame must be a 2D numpy array"))?;
-            if array_dtype(u)? != dt {
-                return Err(PyTypeError::new_err("mixed dtypes in one batch1d call"));
-            }
-        }
-        match dt {
-            ArrayDtype::F64 => self.run_list_typed::<f64>(py, &items, errors),
-            ArrayDtype::F32 => self.run_list_typed::<f32>(py, &items, errors),
-            ArrayDtype::U16 => self.run_list_typed::<u16>(py, &items, errors),
-            ArrayDtype::U32 => self.run_list_typed::<u32>(py, &items, errors),
-            ArrayDtype::I32 => self.run_list_typed::<i32>(py, &items, errors),
-        }
+        run_metal_batch(&self.plan, py, images, errors, "batch1d")
     }
 
     #[pyo3(signature = (chunks, dtype="uint32", *, errors=false))]
@@ -477,13 +544,13 @@ impl PyMetal1dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let dt = parse_bslz4_dtype(dtype)?;
-        let bufs = collect_bslz4_buffers(chunks)?;
-        let slices: Vec<&[u8]> = bufs.iter().map(pybuffer_slice).collect();
+        let dt = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Metal)?;
+        let bufs = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Metal)?;
+        let slices: Vec<&[u8]> = bufs.iter().map(gpu::Bslz4Chunk::as_slice).collect();
         let results = py
             .detach(|| self.plan.integrate_bslz4(&slices, dt, errors))
             .map_err(metal_error)?;
-        Ok(results.into_iter().map(to_python).collect())
+        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
     }
 
     #[pyo3(signature = (n_frames, dtype="float32"))]
@@ -506,81 +573,6 @@ impl PyMetal1dPlan {
 #[pyclass(name = "Metal2dPlan")]
 pub struct PyMetal2dPlan {
     plan: Metal2dPlan,
-}
-
-impl PyMetal2dPlan {
-    fn run_frame_typed<P: MetalPixel + Element>(
-        &self,
-        py: Python<'_>,
-        obj: &Bound<'_, PyAny>,
-        errors: bool,
-    ) -> PyResult<PyIntegrationResult> {
-        let arr = check_2d_array::<P>(obj, self.plan.shape())?;
-        let slice = arr.as_slice()?;
-        let res = py
-            .detach(|| self.plan.integrate_frame(slice, errors))
-            .map_err(metal_error)?;
-        Ok(to_python_2d(res))
-    }
-
-    fn run_stack_typed<P: MetalPixel + Element>(
-        &self,
-        py: Python<'_>,
-        obj: &Bound<'_, PyAny>,
-        errors: bool,
-    ) -> PyResult<Vec<PyIntegrationResult>> {
-        let arr = check_3d_array::<P>(obj, self.plan.shape())?;
-        let slice = arr.as_slice()?;
-        let results = py
-            .detach(|| self.plan.integrate_stack(slice, errors))
-            .map_err(metal_error)?;
-        Ok(results.into_iter().map(to_python_2d).collect())
-    }
-
-    fn run_list_typed<P: MetalPixel + Element>(
-        &self,
-        py: Python<'_>,
-        items: &[Bound<'_, PyAny>],
-        errors: bool,
-    ) -> PyResult<Vec<PyIntegrationResult>> {
-        let arrays: Vec<PyReadonlyArray2<'_, P>> = items
-            .iter()
-            .map(|item| check_2d_array::<P>(item, self.plan.shape()))
-            .collect::<PyResult<_>>()?;
-        let slices: Vec<&[P]> = arrays
-            .iter()
-            .map(|a| a.as_slice().map_err(PyErr::from))
-            .collect::<PyResult<_>>()?;
-        let results = py
-            .detach(|| self.plan.integrate_frames(&slices, errors))
-            .map_err(metal_error)?;
-        Ok(results.into_iter().map(to_python_2d).collect())
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn run_stack_into_numpy<'py, P: MetalPixel + Element>(
-        &self,
-        py: Python<'py>,
-        obj: &Bound<'py, PyAny>,
-        errors: bool,
-    ) -> PyResult<(Bound<'py, PyArray3<f64>>, Option<Bound<'py, PyArray3<f64>>>)> {
-        let arr = check_3d_array::<P>(obj, self.plan.shape())?;
-        let n_frames = arr.shape()[0];
-        let slice = arr.as_slice()?;
-        let n_rad = self.plan.n_radial();
-        let n_az = self.plan.n_azimuthal();
-        let out_int = PyArray3::<f64>::zeros(py, [n_frames, n_az, n_rad], false);
-        let out_err = errors.then(|| PyArray3::<f64>::zeros(py, [n_frames, n_az, n_rad], false));
-        // SAFETY: newly allocated exclusive C-contiguous NumPy arrays.
-        let int_slice = unsafe { out_int.as_slice_mut()? };
-        let err_slice = match &out_err {
-            Some(e) => Some(unsafe { e.as_slice_mut()? }),
-            None => None,
-        };
-        py.detach(|| self.plan.integrate_stack_into(slice, int_slice, err_slice))
-            .map_err(metal_error)?;
-        Ok((out_int, out_err))
-    }
 }
 
 #[pymethods]
@@ -633,16 +625,7 @@ impl PyMetal2dPlan {
         image: &Bound<'_, PyAny>,
         errors: bool,
     ) -> PyResult<PyIntegrationResult> {
-        let untyped = image
-            .cast::<PyUntypedArray>()
-            .map_err(|_| PyTypeError::new_err("image must be a 2D numpy array"))?;
-        match array_dtype(untyped)? {
-            ArrayDtype::F64 => self.run_frame_typed::<f64>(py, image, errors),
-            ArrayDtype::F32 => self.run_frame_typed::<f32>(py, image, errors),
-            ArrayDtype::U16 => self.run_frame_typed::<u16>(py, image, errors),
-            ArrayDtype::U32 => self.run_frame_typed::<u32>(py, image, errors),
-            ArrayDtype::I32 => self.run_frame_typed::<i32>(py, image, errors),
-        }
+        run_metal_frame(&self.plan, py, image, errors)
     }
 
     #[pyo3(signature = (images, *, errors=false))]
@@ -652,46 +635,7 @@ impl PyMetal2dPlan {
         images: &Bound<'_, PyAny>,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        if let Ok(untyped) = images.cast::<PyUntypedArray>() {
-            return match array_dtype(untyped)? {
-                ArrayDtype::F64 => self.run_stack_typed::<f64>(py, images, errors),
-                ArrayDtype::F32 => self.run_stack_typed::<f32>(py, images, errors),
-                ArrayDtype::U16 => self.run_stack_typed::<u16>(py, images, errors),
-                ArrayDtype::U32 => self.run_stack_typed::<u32>(py, images, errors),
-                ArrayDtype::I32 => self.run_stack_typed::<i32>(py, images, errors),
-            };
-        }
-        let items: Vec<Bound<'_, PyAny>> = if let Ok(list) = images.cast::<PyList>() {
-            list.iter().collect()
-        } else if let Ok(tuple) = images.cast::<PyTuple>() {
-            tuple.iter().collect()
-        } else {
-            return Err(PyTypeError::new_err(
-                "images must be a 3D numpy array or a list/tuple of 2D numpy arrays",
-            ));
-        };
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let first = items[0]
-            .cast::<PyUntypedArray>()
-            .map_err(|_| PyTypeError::new_err("each frame must be a 2D numpy array"))?;
-        let dt = array_dtype(first)?;
-        for item in &items[1..] {
-            let u = item
-                .cast::<PyUntypedArray>()
-                .map_err(|_| PyTypeError::new_err("each frame must be a 2D numpy array"))?;
-            if array_dtype(u)? != dt {
-                return Err(PyTypeError::new_err("mixed dtypes in one batch2d call"));
-            }
-        }
-        match dt {
-            ArrayDtype::F64 => self.run_list_typed::<f64>(py, &items, errors),
-            ArrayDtype::F32 => self.run_list_typed::<f32>(py, &items, errors),
-            ArrayDtype::U16 => self.run_list_typed::<u16>(py, &items, errors),
-            ArrayDtype::U32 => self.run_list_typed::<u32>(py, &items, errors),
-            ArrayDtype::I32 => self.run_list_typed::<i32>(py, &items, errors),
-        }
+        run_metal_batch(&self.plan, py, images, errors, "batch2d")
     }
 
     #[pyo3(signature = (images, *, errors=false))]
@@ -700,21 +644,12 @@ impl PyMetal2dPlan {
         py: Python<'py>,
         images: &Bound<'py, PyAny>,
         errors: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<Py<PyAny>> {
         let untyped = images
             .cast::<PyUntypedArray>()
             .map_err(|_| PyTypeError::new_err("images must be a 3D numpy array"))?;
-        let (int_arr, err_arr) = match array_dtype(untyped)? {
-            ArrayDtype::F64 => self.run_stack_into_numpy::<f64>(py, images, errors)?,
-            ArrayDtype::F32 => self.run_stack_into_numpy::<f32>(py, images, errors)?,
-            ArrayDtype::U16 => self.run_stack_into_numpy::<u16>(py, images, errors)?,
-            ArrayDtype::U32 => self.run_stack_into_numpy::<u32>(py, images, errors)?,
-            ArrayDtype::I32 => self.run_stack_into_numpy::<i32>(py, images, errors)?,
-        };
-        match err_arr {
-            Some(e) => Ok((int_arr, e).into_pyobject(py)?.into_any()),
-            None => Ok(int_arr.into_any()),
-        }
+        let dt = array_dtype(untyped)?;
+        dispatch_metal_dtype!(dt, run_metal_stack_into, &self.plan, py, images, errors)
     }
 
     #[pyo3(signature = (chunks, dtype="uint32", *, errors=false))]
@@ -725,13 +660,13 @@ impl PyMetal2dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let dt = parse_bslz4_dtype(dtype)?;
-        let bufs = collect_bslz4_buffers(chunks)?;
-        let slices: Vec<&[u8]> = bufs.iter().map(pybuffer_slice).collect();
+        let dt = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Metal)?;
+        let bufs = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Metal)?;
+        let slices: Vec<&[u8]> = bufs.iter().map(gpu::Bslz4Chunk::as_slice).collect();
         let results = py
             .detach(|| self.plan.integrate_bslz4(&slices, dt, errors))
             .map_err(metal_error)?;
-        Ok(results.into_iter().map(to_python_2d).collect())
+        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
     }
 
     #[pyo3(signature = (n_frames, dtype="float32"))]
@@ -750,6 +685,3 @@ impl PyMetal2dPlan {
         )
     }
 }
-
-#[allow(dead_code)]
-fn _keep_pyarray2_import(_: &PyArray2<f64>) {}
