@@ -142,6 +142,246 @@ fn logspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
     (0..n).map(|i| lo * ratio.powi(i as i32)).collect()
 }
 
+fn poni_from_cell(
+    (d, p1, p2, r1, r2): (f64, f64, f64, f64, f64),
+    pixel1: f64,
+    pixel2: f64,
+    wavelength_m: f64,
+) -> Poni {
+    let mut poni = Poni::new();
+    poni.pixel1 = pixel1;
+    poni.pixel2 = pixel2;
+    poni.distance = d;
+    poni.poni1 = p1;
+    poni.poni2 = p2;
+    poni.rot1 = r1;
+    poni.rot2 = r2;
+    poni.rot3 = 0.0;
+    poni.wavelength = wavelength_m;
+    poni
+}
+
+fn candidates_from_cells(
+    chosen: Vec<ScoredCell>,
+    pixel1: f64,
+    pixel2: f64,
+    wavelength_m: f64,
+) -> Vec<GridSearchCandidate> {
+    chosen
+        .into_iter()
+        .map(|(_weight, n_rings, n_inliers, cell)| GridSearchCandidate {
+            poni: poni_from_cell(cell, pixel1, pixel2, wavelength_m),
+            n_inliers,
+            n_rings_hit: n_rings,
+        })
+        .collect()
+}
+
+/// Subsample `peaks` deterministically with uniform stride up to `max_peaks`.
+fn subsample_grid_peaks(peaks: &[(f64, f64)], max_peaks: usize) -> Vec<(f64, f64)> {
+    if max_peaks == 0 {
+        return Vec::new();
+    }
+    if peaks.len() > max_peaks {
+        let step = peaks.len().div_ceil(max_peaks);
+        peaks.iter().step_by(step).copied().collect()
+    } else {
+        peaks.to_vec()
+    }
+}
+
+/// Build the sorted ring LUT and subsampled working peak set shared by all
+/// top-K grid searches.
+fn prepare_grid_inputs(
+    peaks: &[(f64, f64)],
+    calibrant: &Calibrant,
+    wavelength_m: f64,
+    options: &GridSearchOptions,
+) -> Option<(RingLut, Vec<(f64, f64)>)> {
+    let mut tth_targets: Vec<f64> = calibrant
+        .two_theta_rad(wavelength_m)
+        .into_iter()
+        .take(options.max_ring_index)
+        .flatten()
+        .collect();
+    tth_targets.sort_by(|a, b| a.total_cmp(b));
+    let lut = RingLut::build(&tth_targets, options.tolerance_rad)?;
+    let working = subsample_grid_peaks(peaks, options.max_peaks_for_grid);
+    Some((lut, working))
+}
+
+/// Precomputed rotation matrix components for a `(rot1, rot2)` grid slice.
+struct RotPlane {
+    r00: f64,
+    r01: f64,
+    r02: f64,
+    r11: f64,
+    r12: f64,
+    r20: f64,
+    r21: f64,
+    r22: f64,
+    tc: TrigConsts,
+}
+
+impl RotPlane {
+    fn new(r1: f64, r2: f64) -> Self {
+        let tc = TrigConsts::new(r1, r2);
+        Self {
+            r00: tc.cr2,
+            r01: tc.sr1 * tc.sr2,
+            r02: -tc.cr1 * tc.sr2,
+            r11: tc.cr1,
+            r12: tc.sr1,
+            r20: tc.sr2,
+            r21: -tc.cr2 * tc.sr1,
+            r22: tc.cr1 * tc.cr2,
+            tc,
+        }
+    }
+
+    fn rotate_peaks(&self, working_m: &[(f64, f64)]) -> Vec<[f32; 3]> {
+        working_m
+            .iter()
+            .map(|&(ym, xm)| {
+                [
+                    (ym * self.r00 + xm * self.r01) as f32,
+                    (xm * self.r11) as f32,
+                    (ym * self.r20 + xm * self.r21) as f32,
+                ]
+            })
+            .collect()
+    }
+}
+
+/// Hot inner-loop peak concentration scorer for one `(ox, oy, oz)` origin.
+#[inline(always)]
+fn score_origin(
+    rot_peaks: &[[f32; 3]],
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    lut: &RingLut,
+) -> (f32, (usize, usize)) {
+    let mut ring_mask_lo = 0u64;
+    let mut ring_mask_hi = 0u64;
+    let mut weight_sum = 0.0_f32;
+    let mut count = 0usize;
+
+    for &[px, py, pz] in rot_peaks {
+        let x = px + ox;
+        let y = py + oy;
+        let z = pz + oz;
+        let norm2 = x * x + y * y + z * z;
+        if norm2 <= 0.0 {
+            continue;
+        }
+        let norm = norm2.sqrt();
+        // Cancellation-free sin(2θ / 2) for small 2θ (e.g. AgBh at 0.1 Å):
+        // sin²(θ) = (1 - z/n)/2 = (x² + y²) / (2 * n * (n + z)) when z >= 0.
+        let s = if z >= 0.0 {
+            let r2 = x * x + y * y;
+            (r2 / (2.0_f32 * norm * (norm + z))).sqrt()
+        } else {
+            (0.5_f32 * (1.0 - (z / norm).clamp(-1.0, 1.0)))
+                .max(0.0)
+                .sqrt()
+        };
+        if let Some(e) = lut.lookup(s) {
+            let r = (s - e.s_near).abs();
+            if r < e.local_tol {
+                if e.ring_idx < 64 {
+                    ring_mask_lo |= 1u64 << e.ring_idx;
+                } else if e.ring_idx < 128 {
+                    ring_mask_hi |= 1u64 << (e.ring_idx - 64);
+                }
+                let u = r * e.inv_tol;
+                weight_sum += (-3.125_f32 * u * u).exp();
+                count += 1;
+            }
+        }
+    }
+
+    let meta = if count > 0 {
+        (
+            (ring_mask_lo.count_ones() + ring_mask_hi.count_ones()) as usize,
+            count,
+        )
+    } else {
+        (0, 0)
+    };
+    (weight_sum, meta)
+}
+
+/// Appends every 2D 4-connected local maximum on an `(n1, n2)` plane to `out`.
+fn collect_local_maxima(
+    plane_scores: &[f32],
+    plane_meta: &[(usize, usize)],
+    n1: usize,
+    n2: usize,
+    d: f64,
+    r1: f64,
+    r2: f64,
+    poni_at: impl Fn(usize, usize) -> (f64, f64),
+    out: &mut Vec<ScoredCell>,
+) {
+    for i1 in 0..n1 {
+        let row_off = i1 * n2;
+        for i2 in 0..n2 {
+            let idx = row_off + i2;
+            let sc = plane_scores[idx];
+            let (n_rings, count) = plane_meta[idx];
+            if count == 0 || sc <= 0.0 {
+                continue;
+            }
+            let is_local_max = (i1 == 0 || sc >= plane_scores[idx - n2])
+                && (i1 + 1 == n1 || sc >= plane_scores[idx + n2])
+                && (i2 == 0 || sc >= plane_scores[idx - 1])
+                && (i2 + 1 == n2 || sc >= plane_scores[idx + 1]);
+            if is_local_max {
+                let (p1, p2) = poni_at(i1, i2);
+                out.push((sc, n_rings, count, (d, p1, p2, r1, r2)));
+            }
+        }
+    }
+}
+
+/// Appends up to `limit` distinct basin optima from sorted `entries` into `chosen`.
+fn push_distinct_basins(
+    entries: impl IntoIterator<Item = ScoredCell>,
+    chosen: &mut Vec<ScoredCell>,
+    limit: usize,
+    pixel1: f64,
+    pixel2: f64,
+) {
+    if limit == 0 {
+        return;
+    }
+    let p_tol1 = 35.0 * pixel1;
+    let p_tol2 = 35.0 * pixel2;
+    let rot_tol = 4.0_f64.to_radians();
+    let mut added = 0usize;
+    for entry in entries {
+        if entry.2 == 0 {
+            continue;
+        }
+        let (d, p1, p2, r1, r2) = entry.3;
+        let too_close = chosen.iter().any(|(_, _, _, (cd, cp1, cp2, cr1, cr2))| {
+            (d / cd - 1.0).abs() < 0.08
+                && (r1 - cr1).abs() < rot_tol
+                && (r2 - cr2).abs() < rot_tol
+                && (p1 - cp1).abs() < p_tol1
+                && (p2 - cp2).abs() < p_tol2
+        });
+        if !too_close {
+            chosen.push(entry);
+            added += 1;
+            if added >= limit {
+                break;
+            }
+        }
+    }
+}
+
 /// Grid search for a starting geometry.
 ///
 /// `poni_d1_hint_px`, `poni_d2_hint_px` — best guess for the PONI in pixel
@@ -172,12 +412,7 @@ pub fn grid_search(
     }
 
     // Deterministic uniform-stride subsample of peaks.
-    let working: Vec<(f64, f64)> = if peaks.len() > options.max_peaks_for_grid {
-        let step = peaks.len().div_ceil(options.max_peaks_for_grid);
-        peaks.iter().step_by(step).copied().collect()
-    } else {
-        peaks.to_vec()
-    };
+    let working = subsample_grid_peaks(peaks, options.max_peaks_for_grid);
 
     let distances = logspace(
         options.distance_min,
@@ -242,24 +477,13 @@ pub fn grid_search(
         })
         .collect();
 
-    let &(_, best_count, (d, p1, p2, r1, r2)) = scored
+    let &(_, best_count, cell) = scored
         .iter()
         .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
         .filter(|s| s.1 > 0)?;
 
-    let mut poni = Poni::new();
-    poni.pixel1 = pixel1;
-    poni.pixel2 = pixel2;
-    poni.distance = d;
-    poni.poni1 = p1;
-    poni.poni2 = p2;
-    poni.rot1 = r1;
-    poni.rot2 = r2;
-    poni.rot3 = 0.0;
-    poni.wavelength = wavelength_m;
-
     Some(GridSearchResult {
-        poni,
+        poni: poni_from_cell(cell, pixel1, pixel2, wavelength_m),
         n_inliers: best_count,
         n_cells: cells.len(),
     })
@@ -364,7 +588,6 @@ type ScoredCell = (f32, usize, usize, (f64, f64, f64, f64, f64));
 /// `(r1, r2)` pair so each `(d, p1, p2)` cell only adds a 3-vector offset.
 /// Each `(r1, r2)` slice retains only its local top cells before merging and
 /// greedy basin deduplication.
-#[allow(clippy::too_many_arguments)]
 fn score_rot_grid_top_k(
     rots: &[f64],
     distances: &[f64],
@@ -412,30 +635,12 @@ fn score_rot_grid_top_k(
     let mut merged: Vec<ScoredCell> = rot_pairs
         .par_iter()
         .flat_map(|&(r1, r2)| {
-            let tc = TrigConsts::new(r1, r2);
-            let r00 = tc.cr2;
-            let r01 = tc.sr1 * tc.sr2;
-            let r02 = -tc.cr1 * tc.sr2;
-            let r11 = tc.cr1;
-            let r12 = tc.sr1;
-            let r20 = tc.sr2;
-            let r21 = -tc.cr2 * tc.sr1;
-            let r22 = tc.cr1 * tc.cr2;
-
+            let rp = RotPlane::new(r1, r2);
             // Pre-rotate all working peaks once for this (r1, r2).
-            let rot_peaks: Vec<[f32; 3]> = working_m
-                .iter()
-                .map(|&(ym, xm)| {
-                    [
-                        (ym * r00 + xm * r01) as f32,
-                        (xm * r11) as f32,
-                        (ym * r20 + xm * r21) as f32,
-                    ]
-                })
-                .collect();
+            let rot_peaks = rp.rotate_peaks(&working_m);
 
             let (shift1_per_d, shift2_per_d) = if beam_centered {
-                (-r2.tan() / tc.cr1, tc.sr1 / tc.cr1)
+                (-r2.tan() / rp.tc.cr1, rp.tc.sr1 / rp.tc.cr1)
             } else {
                 (0.0, 0.0)
             };
@@ -454,93 +659,38 @@ fn score_rot_grid_top_k(
             for &d in distances {
                 let s1 = d * shift1_per_d;
                 let s2 = d * shift2_per_d;
-                let d_r02 = d * r02;
-                let d_r12 = d * r12;
-                let d_r22 = d * r22;
+                let d_r02 = d * rp.r02;
+                let d_r12 = d * rp.r12;
+                let d_r22 = d * rp.r22;
 
                 for (i1, &bp1) in base_p1.iter().enumerate() {
                     let p1 = bp1 + s1;
-                    let p1_r00 = -p1 * r00 + d_r02;
-                    let p1_r20 = -p1 * r20 + d_r22;
+                    let p1_r00 = -p1 * rp.r00 + d_r02;
+                    let p1_r20 = -p1 * rp.r20 + d_r22;
                     let row_off = i1 * n2;
 
                     for (i2, &bp2) in base_p2.iter().enumerate() {
                         let p2 = bp2 + s2;
-                        let ox = (p1_r00 - p2 * r01) as f32;
-                        let oy = (-p2 * r11 + d_r12) as f32;
-                        let oz = (p1_r20 - p2 * r21) as f32;
-
-                        let mut ring_mask_lo = 0u64;
-                        let mut ring_mask_hi = 0u64;
-                        let mut weight_sum = 0.0_f32;
-                        let mut count = 0usize;
-
-                        for &[px, py, pz] in &rot_peaks {
-                            let x = px + ox;
-                            let y = py + oy;
-                            let z = pz + oz;
-                            let norm2 = x * x + y * y + z * z;
-                            if norm2 <= 0.0 {
-                                continue;
-                            }
-                            let norm = norm2.sqrt();
-                            // Cancellation-free sin(2θ / 2) for small 2θ (e.g. AgBh at 0.1 Å):
-                            // sin²(θ) = (1 - z/n)/2 = (x² + y²) / (2 * n * (n + z)) when z >= 0.
-                            let s = if z >= 0.0 {
-                                let r2 = x * x + y * y;
-                                (r2 / (2.0_f32 * norm * (norm + z))).sqrt()
-                            } else {
-                                (0.5_f32 * (1.0 - (z / norm).clamp(-1.0, 1.0)))
-                                    .max(0.0)
-                                    .sqrt()
-                            };
-                            if let Some(e) = lut.lookup(s) {
-                                let r = (s - e.s_near).abs();
-                                if r < e.local_tol {
-                                    if e.ring_idx < 64 {
-                                        ring_mask_lo |= 1u64 << e.ring_idx;
-                                    } else if e.ring_idx < 128 {
-                                        ring_mask_hi |= 1u64 << (e.ring_idx - 64);
-                                    }
-                                    let u = r * e.inv_tol;
-                                    weight_sum += (-3.125_f32 * u * u).exp();
-                                    count += 1;
-                                }
-                            }
-                        }
-
+                        let ox = (p1_r00 - p2 * rp.r01) as f32;
+                        let oy = (-p2 * rp.r11 + d_r12) as f32;
+                        let oz = (p1_r20 - p2 * rp.r21) as f32;
+                        let (weight_sum, meta) = score_origin(&rot_peaks, ox, oy, oz, lut);
                         plane_scores[row_off + i2] = weight_sum;
-                        plane_meta[row_off + i2] = if count > 0 {
-                            (
-                                (ring_mask_lo.count_ones() + ring_mask_hi.count_ones()) as usize,
-                                count,
-                            )
-                        } else {
-                            (0, 0)
-                        };
+                        plane_meta[row_off + i2] = meta;
                     }
                 }
 
-                for (i1, &bp1) in base_p1.iter().enumerate() {
-                    let row_off = i1 * n2;
-                    for (i2, &bp2) in base_p2.iter().enumerate() {
-                        let idx = row_off + i2;
-                        let sc = plane_scores[idx];
-                        let (n_rings, count) = plane_meta[idx];
-                        if count == 0 || sc <= 0.0 {
-                            continue;
-                        }
-                        let is_local_max = (i1 == 0 || sc >= plane_scores[idx - n2])
-                            && (i1 + 1 == n1 || sc >= plane_scores[idx + n2])
-                            && (i2 == 0 || sc >= plane_scores[idx - 1])
-                            && (i2 + 1 == n2 || sc >= plane_scores[idx + 1]);
-                        if is_local_max {
-                            let p1 = bp1 + s1;
-                            let p2 = bp2 + s2;
-                            per_d_best.push((sc, n_rings, count, (d, p1, p2, r1, r2)));
-                        }
-                    }
-                }
+                collect_local_maxima(
+                    &plane_scores,
+                    &plane_meta,
+                    n1,
+                    n2,
+                    d,
+                    r1,
+                    r2,
+                    |i1, i2| (base_p1[i1] + s1, base_p2[i2] + s2),
+                    &mut per_d_best,
+                );
             }
             per_d_best
         })
@@ -550,57 +700,59 @@ fn score_rot_grid_top_k(
 
     // Greedy basin deduplication so `top_k` explores distinct local optima.
     let mut chosen: Vec<ScoredCell> = Vec::with_capacity(k_target);
-    let p_tol1 = 35.0 * pixel1;
-    let p_tol2 = 35.0 * pixel2;
-    let rot_tol = 4.0_f64.to_radians();
+    push_distinct_basins(merged, &mut chosen, k_target, pixel1, pixel2);
+    candidates_from_cells(chosen, pixel1, pixel2, wavelength_m)
+}
 
-    for entry in merged {
-        if entry.2 == 0 {
-            continue;
-        }
-        let (d, p1, p2, r1, r2) = entry.3;
-        let too_close = chosen.iter().any(|(_, _, _, (cd, cp1, cp2, cr1, cr2))| {
-            (d / cd - 1.0).abs() < 0.08
-                && (r1 - cr1).abs() < rot_tol
-                && (r2 - cr2).abs() < rot_tol
-                && (p1 - cp1).abs() < p_tol1
-                && (p2 - cp2).abs() < p_tol2
-        });
-        if !too_close {
-            chosen.push(entry);
-            if chosen.len() >= k_target {
-                break;
-            }
-        }
+fn grid_search_top_k_impl(
+    peaks: &[(f64, f64)],
+    hint_d1_px: f64,
+    hint_d2_px: f64,
+    beam_centered: bool,
+    calibrant: &Calibrant,
+    wavelength_m: f64,
+    pixel1: f64,
+    pixel2: f64,
+    options: &GridSearchOptions,
+) -> Vec<GridSearchCandidate> {
+    if peaks.is_empty() {
+        return Vec::new();
     }
+    let Some((lut, working)) = prepare_grid_inputs(peaks, calibrant, wavelength_m, options) else {
+        return Vec::new();
+    };
+    let distances = logspace(
+        options.distance_min,
+        options.distance_max,
+        options.distance_steps,
+    );
+    let rots = linspace(-options.rot_max, options.rot_max, options.rot_steps);
+    let offsets = linspace(
+        -options.poni_search_radius_px,
+        options.poni_search_radius_px,
+        options.poni_grid_steps,
+    );
 
-    chosen
-        .into_iter()
-        .map(|(_weight, n_rings, n_inliers, (d, p1, p2, r1, r2))| {
-            let mut poni = Poni::new();
-            poni.pixel1 = pixel1;
-            poni.pixel2 = pixel2;
-            poni.distance = d;
-            poni.poni1 = p1;
-            poni.poni2 = p2;
-            poni.rot1 = r1;
-            poni.rot2 = r2;
-            poni.rot3 = 0.0;
-            poni.wavelength = wavelength_m;
-            GridSearchCandidate {
-                poni,
-                n_inliers,
-                n_rings_hit: n_rings,
-            }
-        })
-        .collect()
+    score_rot_grid_top_k(
+        &rots,
+        &distances,
+        &offsets,
+        hint_d1_px,
+        hint_d2_px,
+        beam_centered,
+        &working,
+        &lut,
+        pixel1,
+        pixel2,
+        wavelength_m,
+        options.top_k,
+    )
 }
 
 /// Like `grid_search` but returns the top-K cells (sorted best-first by
 /// residual concentration score). Each candidate is independent of the others;
 /// the caller is expected to L-M refine each and pick the lowest-residual
 /// result to disambiguate between basins with similar grid-score.
-#[allow(clippy::too_many_arguments)]
 pub fn grid_search_top_k(
     peaks: &[(f64, f64)],
     poni_d1_hint_px: f64,
@@ -611,53 +763,16 @@ pub fn grid_search_top_k(
     pixel2: f64,
     options: &GridSearchOptions,
 ) -> Vec<GridSearchCandidate> {
-    if peaks.is_empty() {
-        return Vec::new();
-    }
-    let mut tth_targets: Vec<f64> = calibrant
-        .two_theta_rad(wavelength_m)
-        .into_iter()
-        .take(options.max_ring_index)
-        .flatten()
-        .collect();
-    tth_targets.sort_by(|a, b| a.total_cmp(b));
-    let lut = match RingLut::build(&tth_targets, options.tolerance_rad) {
-        Some(l) => l,
-        None => return Vec::new(),
-    };
-
-    let working: Vec<(f64, f64)> = if peaks.len() > options.max_peaks_for_grid {
-        let step = peaks.len().div_ceil(options.max_peaks_for_grid);
-        peaks.iter().step_by(step).copied().collect()
-    } else {
-        peaks.to_vec()
-    };
-
-    let distances = logspace(
-        options.distance_min,
-        options.distance_max,
-        options.distance_steps,
-    );
-    let rots = linspace(-options.rot_max, options.rot_max, options.rot_steps);
-    let poni_offsets = linspace(
-        -options.poni_search_radius_px,
-        options.poni_search_radius_px,
-        options.poni_grid_steps,
-    );
-
-    score_rot_grid_top_k(
-        &rots,
-        &distances,
-        &poni_offsets,
+    grid_search_top_k_impl(
+        peaks,
         poni_d1_hint_px,
         poni_d2_hint_px,
         false,
-        &working,
-        &lut,
+        calibrant,
+        wavelength_m,
         pixel1,
         pixel2,
-        wavelength_m,
-        options.top_k,
+        options,
     )
 }
 
@@ -669,7 +784,6 @@ pub fn grid_search_top_k(
 /// `(-D · tan(rot2) / cos(rot1), +D · tan(rot1))`, which can easily exceed a
 /// local PONI search box around the detector center. Parameterizing by the
 /// beam position covers this regime directly.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn grid_search_top_k_beam_centered(
     peaks: &[(f64, f64)],
     beam_d1_hint_px: f64,
@@ -680,53 +794,16 @@ pub(crate) fn grid_search_top_k_beam_centered(
     pixel2: f64,
     options: &GridSearchOptions,
 ) -> Vec<GridSearchCandidate> {
-    if peaks.is_empty() {
-        return Vec::new();
-    }
-    let mut tth_targets: Vec<f64> = calibrant
-        .two_theta_rad(wavelength_m)
-        .into_iter()
-        .take(options.max_ring_index)
-        .flatten()
-        .collect();
-    tth_targets.sort_by(|a, b| a.total_cmp(b));
-    let lut = match RingLut::build(&tth_targets, options.tolerance_rad) {
-        Some(l) => l,
-        None => return Vec::new(),
-    };
-
-    let working: Vec<(f64, f64)> = if peaks.len() > options.max_peaks_for_grid {
-        let step = peaks.len().div_ceil(options.max_peaks_for_grid);
-        peaks.iter().step_by(step).copied().collect()
-    } else {
-        peaks.to_vec()
-    };
-
-    let distances = logspace(
-        options.distance_min,
-        options.distance_max,
-        options.distance_steps,
-    );
-    let rots = linspace(-options.rot_max, options.rot_max, options.rot_steps);
-    let beam_offsets = linspace(
-        -options.poni_search_radius_px,
-        options.poni_search_radius_px,
-        options.poni_grid_steps,
-    );
-
-    score_rot_grid_top_k(
-        &rots,
-        &distances,
-        &beam_offsets,
+    grid_search_top_k_impl(
+        peaks,
         beam_d1_hint_px,
         beam_d2_hint_px,
         true,
-        &working,
-        &lut,
+        calibrant,
+        wavelength_m,
         pixel1,
         pixel2,
-        wavelength_m,
-        options.top_k,
+        options,
     )
 }
 
@@ -959,7 +1036,6 @@ fn find_symmetry_axes(
 /// pattern (which constrain both the tilt direction `psi = theta ± pi/2` and the
 /// transverse PONI coordinate `s_m`), reducing the 5D search to a fast, dense
 /// slice along each symmetry axis.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn grid_search_top_k_extreme_tilt(
     peaks: &[(f64, f64)],
     dim1: usize,
@@ -979,23 +1055,8 @@ pub(crate) fn grid_search_top_k_extreme_tilt(
         return Vec::new();
     }
 
-    let mut tth_targets: Vec<f64> = calibrant
-        .two_theta_rad(wavelength_m)
-        .into_iter()
-        .take(options.max_ring_index)
-        .flatten()
-        .collect();
-    tth_targets.sort_by(|a, b| a.total_cmp(b));
-    let lut = match RingLut::build(&tth_targets, options.tolerance_rad) {
-        Some(l) => l,
-        None => return Vec::new(),
-    };
-
-    let working: Vec<(f64, f64)> = if peaks.len() > options.max_peaks_for_grid {
-        let step = peaks.len().div_ceil(options.max_peaks_for_grid);
-        peaks.iter().step_by(step).copied().collect()
-    } else {
-        peaks.to_vec()
+    let Some((lut, working)) = prepare_grid_inputs(peaks, calibrant, wavelength_m, options) else {
+        return Vec::new();
     };
     let working_m: Vec<(f64, f64)> = working
         .iter()
@@ -1019,9 +1080,6 @@ pub(crate) fn grid_search_top_k_extreme_tilt(
     let corners = [(0.0, 0.0), (0.0, w_m), (h_m, 0.0), (h_m, w_m)];
 
     let per_axis_k = (options.top_k / axes.len().max(1)).max(12);
-    let p_tol1 = 35.0 * pixel1;
-    let p_tol2 = 35.0 * pixel2;
-    let rot_tol = 4.0_f64.to_radians();
     let mut chosen: Vec<ScoredCell> = Vec::with_capacity(per_axis_k * axes.len());
 
     for &(theta, s_m) in &axes {
@@ -1065,166 +1123,57 @@ pub(crate) fn grid_search_top_k_extreme_tilt(
         let mut axis_cells: Vec<ScoredCell> = rot_pairs
             .par_iter()
             .flat_map(|&(r1, r2)| {
-                let tc = TrigConsts::new(r1, r2);
-                let r00 = tc.cr2;
-                let r01 = tc.sr1 * tc.sr2;
-                let r02 = -tc.cr1 * tc.sr2;
-                let r11 = tc.cr1;
-                let r12 = tc.sr1;
-                let r20 = tc.sr2;
-                let r21 = -tc.cr2 * tc.sr1;
-                let r22 = tc.cr1 * tc.cr2;
-
-                let rot_peaks: Vec<[f32; 3]> = working_m
-                    .iter()
-                    .map(|&(ym, xm)| {
-                        [
-                            (ym * r00 + xm * r01) as f32,
-                            (xm * r11) as f32,
-                            (ym * r20 + xm * r21) as f32,
-                        ]
-                    })
-                    .collect();
+                let rp = RotPlane::new(r1, r2);
+                let rot_peaks = rp.rotate_peaks(&working_m);
 
                 let mut plane_scores = vec![0.0_f32; n_s * n_t];
                 let mut plane_meta = vec![(0usize, 0usize); n_s * n_t];
                 let mut per_d_best: Vec<ScoredCell> = Vec::with_capacity(distances.len() * 4);
 
                 for &d in &distances {
-                    let d_r02 = d * r02;
-                    let d_r12 = d * r12;
-                    let d_r22 = d * r22;
+                    let d_r02 = d * rp.r02;
+                    let d_r12 = d * rp.r12;
+                    let d_r22 = d * rp.r22;
 
                     for (is, &sv) in s_vals.iter().enumerate() {
                         let row_off = is * n_t;
                         for (it, &tv) in t_vals.iter().enumerate() {
                             let p1 = sv * ct - tv * st;
                             let p2 = sv * st + tv * ct;
-                            let ox = (-p1 * r00 - p2 * r01 + d_r02) as f32;
-                            let oy = (-p2 * r11 + d_r12) as f32;
-                            let oz = (-p1 * r20 - p2 * r21 + d_r22) as f32;
-
-                            let mut ring_mask_lo = 0u64;
-                            let mut ring_mask_hi = 0u64;
-                            let mut weight_sum = 0.0_f32;
-                            let mut count = 0usize;
-
-                            for &[px, py, pz] in &rot_peaks {
-                                let x = px + ox;
-                                let y = py + oy;
-                                let z = pz + oz;
-                                let norm2 = x * x + y * y + z * z;
-                                if norm2 <= 0.0 {
-                                    continue;
-                                }
-                                let norm = norm2.sqrt();
-                                let s = if z >= 0.0 {
-                                    let r2_xy = x * x + y * y;
-                                    (r2_xy / (2.0_f32 * norm * (norm + z))).sqrt()
-                                } else {
-                                    (0.5_f32 * (1.0 - (z / norm).clamp(-1.0, 1.0)))
-                                        .max(0.0)
-                                        .sqrt()
-                                };
-                                if let Some(e) = lut.lookup(s) {
-                                    let r = (s - e.s_near).abs();
-                                    if r < e.local_tol {
-                                        if e.ring_idx < 64 {
-                                            ring_mask_lo |= 1u64 << e.ring_idx;
-                                        } else if e.ring_idx < 128 {
-                                            ring_mask_hi |= 1u64 << (e.ring_idx - 64);
-                                        }
-                                        let u = r * e.inv_tol;
-                                        weight_sum += (-3.125_f32 * u * u).exp();
-                                        count += 1;
-                                    }
-                                }
-                            }
-
+                            let ox = (-p1 * rp.r00 - p2 * rp.r01 + d_r02) as f32;
+                            let oy = (-p2 * rp.r11 + d_r12) as f32;
+                            let oz = (-p1 * rp.r20 - p2 * rp.r21 + d_r22) as f32;
+                            let (weight_sum, meta) = score_origin(&rot_peaks, ox, oy, oz, &lut);
                             plane_scores[row_off + it] = weight_sum;
-                            plane_meta[row_off + it] = if count > 0 {
-                                (
-                                    (ring_mask_lo.count_ones() + ring_mask_hi.count_ones())
-                                        as usize,
-                                    count,
-                                )
-                            } else {
-                                (0, 0)
-                            };
+                            plane_meta[row_off + it] = meta;
                         }
                     }
 
-                    for (is, &sv) in s_vals.iter().enumerate() {
-                        let row_off = is * n_t;
-                        for (it, &tv) in t_vals.iter().enumerate() {
-                            let idx = row_off + it;
-                            let sc = plane_scores[idx];
-                            let (n_rings, count) = plane_meta[idx];
-                            if count == 0 || sc <= 0.0 {
-                                continue;
-                            }
-                            let is_local_max = (is == 0 || sc >= plane_scores[idx - n_t])
-                                && (is + 1 == n_s || sc >= plane_scores[idx + n_t])
-                                && (it == 0 || sc >= plane_scores[idx - 1])
-                                && (it + 1 == n_t || sc >= plane_scores[idx + 1]);
-                            if is_local_max {
-                                let p1 = sv * ct - tv * st;
-                                let p2 = sv * st + tv * ct;
-                                per_d_best.push((sc, n_rings, count, (d, p1, p2, r1, r2)));
-                            }
-                        }
-                    }
+                    collect_local_maxima(
+                        &plane_scores,
+                        &plane_meta,
+                        n_s,
+                        n_t,
+                        d,
+                        r1,
+                        r2,
+                        |is, it| {
+                            let (sv, tv) = (s_vals[is], t_vals[it]);
+                            (sv * ct - tv * st, sv * st + tv * ct)
+                        },
+                        &mut per_d_best,
+                    );
                 }
                 per_d_best
             })
             .collect();
 
         axis_cells.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut axis_chosen = 0usize;
-        for entry in axis_cells {
-            if entry.2 == 0 {
-                continue;
-            }
-            let (d, p1, p2, r1, r2) = entry.3;
-            let too_close = chosen.iter().any(|(_, _, _, (cd, cp1, cp2, cr1, cr2))| {
-                (d / cd - 1.0).abs() < 0.08
-                    && (r1 - cr1).abs() < rot_tol
-                    && (r2 - cr2).abs() < rot_tol
-                    && (p1 - cp1).abs() < p_tol1
-                    && (p2 - cp2).abs() < p_tol2
-            });
-            if !too_close {
-                chosen.push(entry);
-                axis_chosen += 1;
-                if axis_chosen >= per_axis_k {
-                    break;
-                }
-            }
-        }
+        push_distinct_basins(axis_cells, &mut chosen, per_axis_k, pixel1, pixel2);
     }
 
     chosen.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-    chosen
-        .into_iter()
-        .map(|(_weight, n_rings, n_inliers, (d, p1, p2, r1, r2))| {
-            let mut poni = Poni::new();
-            poni.pixel1 = pixel1;
-            poni.pixel2 = pixel2;
-            poni.distance = d;
-            poni.poni1 = p1;
-            poni.poni2 = p2;
-            poni.rot1 = r1;
-            poni.rot2 = r2;
-            poni.rot3 = 0.0;
-            poni.wavelength = wavelength_m;
-            GridSearchCandidate {
-                poni,
-                n_inliers,
-                n_rings_hit: n_rings,
-            }
-        })
-        .collect()
+    candidates_from_cells(chosen, pixel1, pixel2, wavelength_m)
 }
 
 #[cfg(test)]
@@ -1505,5 +1454,21 @@ mod tests {
             th.to_degrees(),
             s_m / poni.pixel1
         );
+    }
+
+    #[test]
+    fn zero_limits_do_not_panic_or_push() {
+        let peaks = [(10.0, 20.0), (30.0, 40.0)];
+        assert!(subsample_grid_peaks(&peaks, 0).is_empty());
+
+        let mut chosen = Vec::new();
+        push_distinct_basins(
+            [(10.0, 3, 20, (0.2, 0.05, 0.05, 0.0, 0.0))],
+            &mut chosen,
+            0,
+            1e-4,
+            1e-4,
+        );
+        assert!(chosen.is_empty());
     }
 }
