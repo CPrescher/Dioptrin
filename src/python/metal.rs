@@ -4,17 +4,14 @@
 use std::ffi::c_int;
 use std::sync::Mutex;
 
-use numpy::{
-    Element, PyArrayDescrMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray,
-    PyUntypedArrayMethods,
-};
+use numpy::{Element, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use super::gpu;
+use super::gpu::{self, GpuPixelDtype as ArrayDtype};
 use super::results::PyIntegrationResult;
 use crate::integration::{
     Integrator, Metal1dOptions, Metal1dPlan, Metal2dPlan, MetalError, MetalPixel, MetalPrecision,
@@ -124,33 +121,11 @@ pub fn metal_info_py<'py>(py: Python<'py>, device: usize) -> PyResult<Bound<'py,
     Ok(dict)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArrayDtype {
-    F64,
-    F32,
-    U16,
-    U32,
-    I32,
-}
-
-fn array_dtype<'py>(array: &Bound<'py, PyUntypedArray>) -> PyResult<ArrayDtype> {
+fn array_dtype(array: &Bound<'_, PyUntypedArray>) -> PyResult<ArrayDtype> {
     let py = array.py();
-    let descr = array.dtype();
-    if descr.is_equiv_to(&numpy::dtype::<f64>(py)) {
-        Ok(ArrayDtype::F64)
-    } else if descr.is_equiv_to(&numpy::dtype::<f32>(py)) {
-        Ok(ArrayDtype::F32)
-    } else if descr.is_equiv_to(&numpy::dtype::<u16>(py)) {
-        Ok(ArrayDtype::U16)
-    } else if descr.is_equiv_to(&numpy::dtype::<u32>(py)) {
-        Ok(ArrayDtype::U32)
-    } else if descr.is_equiv_to(&numpy::dtype::<i32>(py)) {
-        Ok(ArrayDtype::I32)
-    } else {
-        Err(PyTypeError::new_err(
-            "expected float64, float32, uint16, uint32 or int32 numpy array",
-        ))
-    }
+    ArrayDtype::from_descr(py, &array.dtype()).ok_or_else(|| {
+        PyTypeError::new_err("expected float64, float32, uint16, uint32 or int32 numpy array")
+    })
 }
 
 fn check_2d_array<'py, T: Element>(
@@ -414,7 +389,7 @@ fn run_metal_stack_into<P: MetalPixel + Element>(
 #[pyclass(name = "_MetalSharedBuffer")]
 struct MetalSharedOwner {
     buf: Mutex<MetalSharedBytes>,
-    len: usize,
+    len: isize,
 }
 
 #[pymethods]
@@ -429,9 +404,8 @@ impl MetalSharedOwner {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("shared buffer lock poisoned"))?;
         let ptr = guard.as_mut_ptr();
-        let rc = unsafe {
-            ffi::PyBuffer_FillInfo(view, slf.as_ptr(), ptr.cast(), slf.len as isize, 0, flags)
-        };
+        let rc =
+            unsafe { ffi::PyBuffer_FillInfo(view, slf.as_ptr(), ptr.cast(), slf.len, 0, flags) };
         if rc != 0 {
             return Err(PyErr::fetch(slf.py()));
         }
@@ -446,33 +420,22 @@ fn alloc_shared_numpy<'py>(
     n_frames: usize,
     dtype: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let (elem_bytes, np_dtype) = match dtype {
-        "float32" | "f32" => (size_of::<f32>(), "float32"),
-        "uint16" | "u16" => (size_of::<u16>(), "uint16"),
-        "uint32" | "u32" => (size_of::<u32>(), "uint32"),
-        "int32" | "i32" => (size_of::<i32>(), "int32"),
-        "float64" | "f64" => (size_of::<f64>(), "float64"),
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "unsupported shared batch dtype {dtype:?}; expected float32, uint16, uint32, int32 or float64"
-            )));
-        }
-    };
-    let bytes = n_frames
-        .checked_mul(shape.0)
-        .and_then(|v| v.checked_mul(shape.1))
-        .and_then(|v| v.checked_mul(elem_bytes))
-        .ok_or_else(|| PyValueError::new_err("shared batch byte size overflow"))?;
+    let dt = ArrayDtype::from_str_name(dtype).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unsupported shared batch dtype {dtype:?}; expected float32, uint16, uint32, int32 or float64"
+        ))
+    })?;
+    let (bytes, len) = gpu::checked_batch_bytes(n_frames, shape, dt.itemsize(), "shared batch")?;
     let buf = py.detach(|| alloc(bytes)).map_err(metal_error)?;
     let owner = Py::new(
         py,
         MetalSharedOwner {
             buf: Mutex::new(buf),
-            len: bytes,
+            len,
         },
     )?;
     let np = py.import("numpy")?;
-    let arr = np.call_method1("frombuffer", (owner, np_dtype))?;
+    let arr = np.call_method1("frombuffer", (owner, dt.name()))?;
     arr.call_method1("reshape", ((n_frames, shape.0, shape.1),))
 }
 
@@ -544,13 +507,14 @@ impl PyMetal1dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let dt = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Metal)?;
-        let bufs = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Metal)?;
-        let slices: Vec<&[u8]> = bufs.iter().map(gpu::Bslz4Chunk::as_slice).collect();
-        let results = py
-            .detach(|| self.plan.integrate_bslz4(&slices, dt, errors))
-            .map_err(metal_error)?;
-        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
+        gpu::run_bslz4_batch(
+            py,
+            chunks,
+            dtype,
+            gpu::Bslz4ErrorPolicy::Metal,
+            |slices, dt| self.plan.integrate_bslz4(slices, dt, errors),
+            metal_error,
+        )
     }
 
     #[pyo3(signature = (n_frames, dtype="float32"))]
@@ -660,13 +624,14 @@ impl PyMetal2dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let dt = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Metal)?;
-        let bufs = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Metal)?;
-        let slices: Vec<&[u8]> = bufs.iter().map(gpu::Bslz4Chunk::as_slice).collect();
-        let results = py
-            .detach(|| self.plan.integrate_bslz4(&slices, dt, errors))
-            .map_err(metal_error)?;
-        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
+        gpu::run_bslz4_batch(
+            py,
+            chunks,
+            dtype,
+            gpu::Bslz4ErrorPolicy::Metal,
+            |slices, dt| self.plan.integrate_bslz4(slices, dt, errors),
+            metal_error,
+        )
     }
 
     #[pyo3(signature = (n_frames, dtype="float32"))]

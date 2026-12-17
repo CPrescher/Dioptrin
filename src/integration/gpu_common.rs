@@ -47,7 +47,7 @@ impl Layout {
     #[cfg(all(test, feature = "cuda"))]
     pub(crate) const ALL: [Self; 4] = [Self::Block, Self::Warp, Self::SubWarp, Self::Thread];
 
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+    #[cfg(feature = "cuda")]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Block => "block",
@@ -208,6 +208,80 @@ pub(crate) fn check_configuration_2d(
             .map_err(ConfigError::InvalidInput)?;
     }
     Ok(pixels)
+}
+
+/// Validates that every frame slice has `shape.0 * shape.1` pixels.
+pub(crate) fn validate_frames_len<P>(
+    frames: &[&[P]],
+    shape: (usize, usize),
+    backend: &str,
+) -> Result<(), String> {
+    let pixels = shape.0 * shape.1;
+    if let Some((index, frame)) = frames
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| frame.len() != pixels)
+    {
+        return Err(format!(
+            "frame {index} has {} pixels, but the {backend} plan expects {pixels} ({} x {})",
+            frame.len(),
+            shape.0,
+            shape.1
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that a contiguous stack slice has a whole number of `pixels`-element
+/// frames, returning the frame count.
+pub(crate) fn validate_stack_len(len: usize, pixels: usize) -> Result<usize, String> {
+    if pixels == 0 {
+        return Err("plan pixel count must be positive".into());
+    }
+    if !len.is_multiple_of(pixels) {
+        return Err(format!(
+            "stack of {len} values is not a whole number of {pixels}-pixel frames"
+        ));
+    }
+    Ok(len / pixels)
+}
+
+/// Validates that output buffers have length `n_frames * bins` (checked for overflow).
+pub(crate) fn validate_output_len(
+    out_intensity: &[f64],
+    out_errors: Option<&[f64]>,
+    n_frames: usize,
+    bins: usize,
+    desc: &str,
+) -> Result<(), String> {
+    let expected = n_frames
+        .checked_mul(bins)
+        .ok_or_else(|| format!("output buffer length overflow for {desc}"))?;
+    if out_intensity.len() != expected || out_errors.is_some_and(|e| e.len() != expected) {
+        return Err(format!("output buffer length does not match {desc}"));
+    }
+    Ok(())
+}
+
+/// Wraps raw per-frame `(intensity, errors)` outputs into [`Fixed2dResult`] values.
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+pub(crate) fn wrap_2d_results(
+    raw: Vec<(Vec<f64>, Option<Vec<f64>>)>,
+    radial: &Option<Vec<f64>>,
+    azimuthal: &Option<Vec<f64>>,
+    n_radial: usize,
+    n_azimuthal: usize,
+) -> Vec<super::Fixed2dResult> {
+    raw.into_iter()
+        .map(|(intensity, errors)| super::Fixed2dResult {
+            radial: radial.clone(),
+            azimuthal: azimuthal.clone(),
+            intensity,
+            errors,
+            n_radial,
+            n_azimuthal,
+        })
+        .collect()
 }
 
 /// Host CSR table in 32-bit device index types, borrowed from the integrator's

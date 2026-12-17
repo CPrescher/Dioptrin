@@ -503,19 +503,8 @@ impl Cuda1dPlan {
         frames: &[&[P]],
         errors: bool,
     ) -> Result<Vec<Fixed1dResult>, CudaError> {
-        let pixels = self.shape.0 * self.shape.1;
-        if let Some((index, frame)) = frames
-            .iter()
-            .enumerate()
-            .find(|(_, frame)| frame.len() != pixels)
-        {
-            return Err(CudaError::InvalidInput(format!(
-                "frame {index} has {} pixels, but the CUDA plan expects {pixels} ({} x {})",
-                frame.len(),
-                self.shape.0,
-                self.shape.1
-            )));
-        }
+        gpu_common::validate_frames_len(frames, self.shape, "CUDA")
+            .map_err(CudaError::InvalidInput)?;
         if frames.is_empty() {
             return Ok(Vec::new());
         }
@@ -536,13 +525,8 @@ impl Cuda1dPlan {
         stack: &[P],
         errors: bool,
     ) -> Result<Vec<Fixed1dResult>, CudaError> {
-        let pixels = self.shape.0 * self.shape.1;
-        if !stack.len().is_multiple_of(pixels) {
-            return Err(CudaError::InvalidInput(format!(
-                "stack of {} values is not a whole number of {pixels}-pixel frames",
-                stack.len()
-            )));
-        }
+        gpu_common::validate_stack_len(stack.len(), self.shape.0 * self.shape.1)
+            .map_err(CudaError::InvalidInput)?;
         if stack.is_empty() {
             return Ok(Vec::new());
         }
@@ -565,57 +549,54 @@ impl Cuda1dPlan {
         self.run_bslz4(chunks, dtype, errors)
     }
 
-    #[cfg(feature = "cuda")]
     fn run_bslz4(
         &self,
         chunks: &[&[u8]],
         dtype: Bslz4Dtype,
         errors: bool,
     ) -> Result<Vec<Fixed1dResult>, CudaError> {
-        self.engine.run_bslz4(chunks, dtype, errors, &self.radial)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    fn run_bslz4(
-        &self,
-        _chunks: &[&[u8]],
-        _dtype: Bslz4Dtype,
-        _errors: bool,
-    ) -> Result<Vec<Fixed1dResult>, CudaError> {
-        match self.engine {}
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.run_bslz4(chunks, dtype, errors, &self.radial)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (chunks, dtype, errors);
+            match self.engine {}
+        }
     }
 
     /// Runs `frames` (see `Engine::run` for `stacked`).
-    #[cfg(feature = "cuda")]
     fn run(
         &self,
         frames: sealed::Frames<'_, '_>,
         stacked: bool,
         errors: bool,
     ) -> Result<Vec<Fixed1dResult>, CudaError> {
-        self.engine.run(frames, stacked, errors, &self.radial)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    fn run(
-        &self,
-        _frames: sealed::Frames<'_, '_>,
-        _stacked: bool,
-        _errors: bool,
-    ) -> Result<Vec<Fixed1dResult>, CudaError> {
-        match self.engine {}
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.run(frames, stacked, errors, &self.radial)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (frames, stacked, errors);
+            match self.engine {}
+        }
     }
 
     /// Allocates `bytes` of page-locked (pinned) host memory on this plan's
     /// CUDA context, for zero-copy DMA uploads.
-    #[cfg(all(feature = "cuda", feature = "python"))]
+    #[cfg(feature = "python")]
     pub(crate) fn alloc_pinned_bytes(&self, bytes: usize) -> Result<CudaPinnedBytes, CudaError> {
-        self.engine.alloc_pinned_bytes(bytes)
-    }
-
-    #[cfg(all(not(feature = "cuda"), feature = "python"))]
-    pub(crate) fn alloc_pinned_bytes(&self, _bytes: usize) -> Result<CudaPinnedBytes, CudaError> {
-        match self.engine {}
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.alloc_pinned_bytes(bytes)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bytes;
+            match self.engine {}
+        }
     }
 }
 
@@ -720,19 +701,8 @@ impl Cuda2dPlan {
         frames: &[&[P]],
         errors: bool,
     ) -> Result<Vec<Fixed2dResult>, CudaError> {
-        let pixels = self.shape.0 * self.shape.1;
-        if let Some((index, frame)) = frames
-            .iter()
-            .enumerate()
-            .find(|(_, frame)| frame.len() != pixels)
-        {
-            return Err(CudaError::InvalidInput(format!(
-                "frame {index} has {} pixels, but the CUDA plan expects {pixels} ({} x {})",
-                frame.len(),
-                self.shape.0,
-                self.shape.1
-            )));
-        }
+        gpu_common::validate_frames_len(frames, self.shape, "CUDA")
+            .map_err(CudaError::InvalidInput)?;
         if frames.is_empty() {
             return Ok(Vec::new());
         }
@@ -744,13 +714,8 @@ impl Cuda2dPlan {
         stack: &[P],
         errors: bool,
     ) -> Result<Vec<Fixed2dResult>, CudaError> {
-        let pixels = self.shape.0 * self.shape.1;
-        if !stack.len().is_multiple_of(pixels) {
-            return Err(CudaError::InvalidInput(format!(
-                "stack of {} values is not a whole number of {pixels}-pixel frames",
-                stack.len()
-            )));
-        }
+        gpu_common::validate_stack_len(stack.len(), self.shape.0 * self.shape.1)
+            .map_err(CudaError::InvalidInput)?;
         if stack.is_empty() {
             return Ok(Vec::new());
         }
@@ -775,28 +740,16 @@ impl Cuda2dPlan {
         out_intensity: &mut [f64],
         out_errors: Option<&mut [f64]>,
     ) -> Result<(), CudaError> {
-        let pixels = self.shape.0 * self.shape.1;
-        let bins = self.n_radial * self.n_azimuthal;
-        if let Some((index, frame)) = frames
-            .iter()
-            .enumerate()
-            .find(|(_, frame)| frame.len() != pixels)
-        {
-            return Err(CudaError::InvalidInput(format!(
-                "frame {index} has {} pixels, but the CUDA plan expects {pixels} ({} x {})",
-                frame.len(),
-                self.shape.0,
-                self.shape.1
-            )));
-        }
-        let expected = frames.len() * bins;
-        if out_intensity.len() != expected
-            || out_errors.as_ref().is_some_and(|e| e.len() != expected)
-        {
-            return Err(CudaError::InvalidInput(
-                "output buffer length does not match frames * n_radial * n_azimuthal".into(),
-            ));
-        }
+        gpu_common::validate_frames_len(frames, self.shape, "CUDA")
+            .map_err(CudaError::InvalidInput)?;
+        gpu_common::validate_output_len(
+            out_intensity,
+            out_errors.as_deref(),
+            frames.len(),
+            self.n_radial * self.n_azimuthal,
+            "frames * n_radial * n_azimuthal",
+        )
+        .map_err(CudaError::InvalidInput)?;
         if frames.is_empty() {
             return Ok(());
         }
@@ -814,23 +767,16 @@ impl Cuda2dPlan {
         out_intensity: &mut [f64],
         out_errors: Option<&mut [f64]>,
     ) -> Result<(), CudaError> {
-        let pixels = self.shape.0 * self.shape.1;
-        let bins = self.n_radial * self.n_azimuthal;
-        if !stack.len().is_multiple_of(pixels) {
-            return Err(CudaError::InvalidInput(format!(
-                "stack of {} values is not a whole number of {pixels}-pixel frames",
-                stack.len()
-            )));
-        }
-        let count = stack.len() / pixels;
-        let expected = count * bins;
-        if out_intensity.len() != expected
-            || out_errors.as_ref().is_some_and(|e| e.len() != expected)
-        {
-            return Err(CudaError::InvalidInput(
-                "output buffer length does not match frames * n_radial * n_azimuthal".into(),
-            ));
-        }
+        let count = gpu_common::validate_stack_len(stack.len(), self.shape.0 * self.shape.1)
+            .map_err(CudaError::InvalidInput)?;
+        gpu_common::validate_output_len(
+            out_intensity,
+            out_errors.as_deref(),
+            count,
+            self.n_radial * self.n_azimuthal,
+            "frames * n_radial * n_azimuthal",
+        )
+        .map_err(CudaError::InvalidInput)?;
         if stack.is_empty() {
             return Ok(());
         }
@@ -849,22 +795,20 @@ impl Cuda2dPlan {
         out_intensity: &mut [f64],
         out_errors: Option<&mut [f64]>,
     ) -> Result<(), CudaError> {
-        let bins = self.n_radial * self.n_azimuthal;
-        let expected = chunks.len() * bins;
-        if out_intensity.len() != expected
-            || out_errors.as_ref().is_some_and(|e| e.len() != expected)
-        {
-            return Err(CudaError::InvalidInput(
-                "output buffer length does not match chunks * n_radial * n_azimuthal".into(),
-            ));
-        }
+        gpu_common::validate_output_len(
+            out_intensity,
+            out_errors.as_deref(),
+            chunks.len(),
+            self.n_radial * self.n_azimuthal,
+            "chunks * n_radial * n_azimuthal",
+        )
+        .map_err(CudaError::InvalidInput)?;
         if chunks.is_empty() {
             return Ok(());
         }
         self.run_bslz4_into(chunks, dtype, out_intensity, out_errors)
     }
 
-    #[cfg(feature = "cuda")]
     fn run_into(
         &self,
         frames: sealed::Frames<'_, '_>,
@@ -872,22 +816,18 @@ impl Cuda2dPlan {
         out_intensity: &mut [f64],
         out_errors: Option<&mut [f64]>,
     ) -> Result<(), CudaError> {
-        self.engine
-            .run_into(frames, stacked, out_intensity, out_errors)
+        #[cfg(feature = "cuda")]
+        {
+            self.engine
+                .run_into(frames, stacked, out_intensity, out_errors)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (frames, stacked, out_intensity, out_errors);
+            match self.engine {}
+        }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    fn run_into(
-        &self,
-        _frames: sealed::Frames<'_, '_>,
-        _stacked: bool,
-        _out_intensity: &mut [f64],
-        _out_errors: Option<&mut [f64]>,
-    ) -> Result<(), CudaError> {
-        match self.engine {}
-    }
-
-    #[cfg(feature = "cuda")]
     fn run_bslz4_into(
         &self,
         chunks: &[&[u8]],
@@ -895,83 +835,75 @@ impl Cuda2dPlan {
         out_intensity: &mut [f64],
         out_errors: Option<&mut [f64]>,
     ) -> Result<(), CudaError> {
-        self.engine
-            .run_bslz4_into(chunks, dtype, out_intensity, out_errors)
+        #[cfg(feature = "cuda")]
+        {
+            self.engine
+                .run_bslz4_into(chunks, dtype, out_intensity, out_errors)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (chunks, dtype, out_intensity, out_errors);
+            match self.engine {}
+        }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    fn run_bslz4_into(
-        &self,
-        _chunks: &[&[u8]],
-        _dtype: Bslz4Dtype,
-        _out_intensity: &mut [f64],
-        _out_errors: Option<&mut [f64]>,
-    ) -> Result<(), CudaError> {
-        match self.engine {}
-    }
-
-    #[cfg(feature = "cuda")]
-    fn wrap_results(&self, raw: Vec<(Vec<f64>, Option<Vec<f64>>)>) -> Vec<Fixed2dResult> {
-        raw.into_iter()
-            .map(|(intensity, errors)| Fixed2dResult {
-                radial: self.radial.clone(),
-                azimuthal: self.azimuthal.clone(),
-                intensity,
-                errors,
-                n_radial: self.n_radial,
-                n_azimuthal: self.n_azimuthal,
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "cuda")]
     fn run(
         &self,
         frames: sealed::Frames<'_, '_>,
         stacked: bool,
         errors: bool,
     ) -> Result<Vec<Fixed2dResult>, CudaError> {
-        Ok(self.wrap_results(self.engine.run_raw(frames, stacked, errors)?))
+        #[cfg(feature = "cuda")]
+        {
+            Ok(gpu_common::wrap_2d_results(
+                self.engine.run_raw(frames, stacked, errors)?,
+                &self.radial,
+                &self.azimuthal,
+                self.n_radial,
+                self.n_azimuthal,
+            ))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (frames, stacked, errors);
+            match self.engine {}
+        }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    fn run(
-        &self,
-        _frames: sealed::Frames<'_, '_>,
-        _stacked: bool,
-        _errors: bool,
-    ) -> Result<Vec<Fixed2dResult>, CudaError> {
-        match self.engine {}
-    }
-
-    #[cfg(feature = "cuda")]
     fn run_bslz4(
         &self,
         chunks: &[&[u8]],
         dtype: Bslz4Dtype,
         errors: bool,
     ) -> Result<Vec<Fixed2dResult>, CudaError> {
-        Ok(self.wrap_results(self.engine.run_bslz4_raw(chunks, dtype, errors)?))
+        #[cfg(feature = "cuda")]
+        {
+            Ok(gpu_common::wrap_2d_results(
+                self.engine.run_bslz4_raw(chunks, dtype, errors)?,
+                &self.radial,
+                &self.azimuthal,
+                self.n_radial,
+                self.n_azimuthal,
+            ))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (chunks, dtype, errors);
+            match self.engine {}
+        }
     }
 
-    #[cfg(not(feature = "cuda"))]
-    fn run_bslz4(
-        &self,
-        _chunks: &[&[u8]],
-        _dtype: Bslz4Dtype,
-        _errors: bool,
-    ) -> Result<Vec<Fixed2dResult>, CudaError> {
-        match self.engine {}
-    }
-
-    #[cfg(all(feature = "cuda", feature = "python"))]
+    #[cfg(feature = "python")]
     pub(crate) fn alloc_pinned_bytes(&self, bytes: usize) -> Result<CudaPinnedBytes, CudaError> {
-        self.engine.alloc_pinned_bytes(bytes)
-    }
-
-    #[cfg(all(not(feature = "cuda"), feature = "python"))]
-    pub(crate) fn alloc_pinned_bytes(&self, _bytes: usize) -> Result<CudaPinnedBytes, CudaError> {
-        match self.engine {}
+        #[cfg(feature = "cuda")]
+        {
+            self.engine.alloc_pinned_bytes(bytes)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bytes;
+            match self.engine {}
+        }
     }
 }
 

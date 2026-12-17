@@ -1,19 +1,23 @@
-//! Comprehensive before/after CPU vs Metal benchmark suite (1D, 2D, native ints, zero-copy, BSLZ4).
+//! Public-API CPU vs Metal benchmark suite (1D, 2D, native ints, zero-copy, BSLZ4).
 //!
 //! Run with:
-//! `cargo test --release --features metal --lib integration::metal::bench::run_metal_benchmarks -- --ignored --nocapture`
+//! `cargo run --release --features metal --example benchmark_metal`
 
+use std::borrow::Cow;
+use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
-use super::*;
-use crate::frame::{Frame, Pixel};
-use crate::geometry::Geometry;
-use crate::integration::{Bslz4Dtype, IntegrationMethod, Integrator, MaskMode};
-use crate::mask::Mask;
-use crate::poni::Poni;
+use dioptrin::frame::Frame;
+use dioptrin::geometry::Geometry;
+use dioptrin::integration::{
+    Bslz4Dtype, Fixed1dPlan, InputOrder, IntegrationMethod, Integrator, MaskMode, Metal1dOptions,
+    Metal2dOptions, metal_info,
+};
+use dioptrin::mask::Mask;
+use dioptrin::poni::Poni;
 
 fn median_ms(samples: &mut [f64]) -> f64 {
     samples.sort_by(|a, b| a.total_cmp(b));
@@ -92,31 +96,60 @@ fn make_integrator(
     ai
 }
 
-/// Runs the current `main` 4-frame SIMD-tiled CPU 1D batch path across Rayon workers,
-/// or a prebuilt `Fixed1dPlan` for single-frame calls.
-fn cpu_batch1d<P: Pixel + Sync>(
-    ai: &Integrator,
-    single_plan: &crate::integration::Fixed1dPlan,
-    frames: &[&[P]],
-    shape: (usize, usize),
-    bins: usize,
-    errors: bool,
-) {
-    if frames.len() >= 4 && frames.len().is_multiple_of(4) {
-        let groups: Vec<[&[P]; 4]> = frames.as_chunks::<4>().0.to_vec();
-        groups.into_par_iter().for_each(|g| {
-            let _ = ai.try_integrate1d_batch4(g, shape.0, shape.1, bins, errors, false);
-        });
-    } else {
-        frames.par_iter().for_each(|fr| {
-            let f64_fr: Vec<f64> = fr.iter().map(|&v| v.to_f64()).collect();
-            let _ = single_plan.integrate_frame(&f64_fr, errors);
-        });
+trait BenchPixel: Copy + Sync {
+    fn as_f64_slice(src: &[Self]) -> Cow<'_, [f64]>;
+}
+
+impl BenchPixel for f64 {
+    fn as_f64_slice(src: &[Self]) -> Cow<'_, [f64]> {
+        Cow::Borrowed(src)
     }
 }
 
-/// Runs the current `main` 4-frame SIMD-tiled CPU 2D batch path across Rayon workers.
-fn cpu_batch2d<P: Pixel + Sync>(
+impl BenchPixel for f32 {
+    fn as_f64_slice(src: &[Self]) -> Cow<'_, [f64]> {
+        Cow::Owned(src.iter().map(|&v| v as f64).collect())
+    }
+}
+
+impl BenchPixel for u16 {
+    fn as_f64_slice(src: &[Self]) -> Cow<'_, [f64]> {
+        Cow::Owned(src.iter().map(|&v| v as f64).collect())
+    }
+}
+
+/// Runs the public per-frame CPU `Fixed1dPlan` across Rayon workers.
+/// Note: for `f32`, this includes conversion to `f64`.
+fn cpu_batch1d<P: BenchPixel>(single_plan: &Fixed1dPlan, frames: &[&[P]], errors: bool) {
+    frames.par_iter().for_each(|fr| {
+        let f64_fr = P::as_f64_slice(fr);
+        let res = single_plan
+            .integrate_frame(&f64_fr, errors)
+            .expect("CPU Fixed1dPlan::integrate_frame failed");
+        black_box(res);
+    });
+}
+
+/// Runs the public native-`u16` CPU `Fixed1dPlan::worker` path across Rayon workers.
+fn cpu_batch1d_u16(single_plan: &Fixed1dPlan, frames: &[&[u16]], errors: bool) {
+    frames.par_iter().for_each_init(
+        || single_plan.worker(errors, InputOrder::Detector),
+        |worker, fr| {
+            worker.begin_frame();
+            worker
+                .push_u16_block(0, fr)
+                .expect("CPU Fixed1dWorker::push_u16_block failed");
+            let res = worker
+                .finish_frame()
+                .expect("CPU Fixed1dWorker::finish_frame failed");
+            black_box(res);
+        },
+    );
+}
+
+/// Runs the public per-frame CPU 2D integration path across Rayon workers.
+/// Note: for `f32` and `u16`, this includes conversion to `f64`.
+fn cpu_batch2d<P: BenchPixel>(
     ai: &Integrator,
     frames: &[&[P]],
     shape: (usize, usize),
@@ -124,27 +157,16 @@ fn cpu_batch2d<P: Pixel + Sync>(
     n_azim: usize,
     errors: bool,
 ) {
-    if frames.len() >= 4 && frames.len().is_multiple_of(4) {
-        let groups: Vec<[&[P]; 4]> = frames.as_chunks::<4>().0.to_vec();
-        groups.into_par_iter().for_each(|g| {
-            let _ =
-                ai.try_integrate2d_batch4(g, shape.0, shape.1, n_rad, n_azim, None, errors, false);
-        });
-    } else {
-        frames.par_iter().for_each(|fr| {
-            let f = Frame {
-                name: String::new(),
-                data: fr.iter().map(|&v| v.to_f64()).collect(),
-                dim1: shape.0,
-                dim2: shape.1,
-            };
-            if errors {
-                let _ = ai.integrate2d_with_errors(&f, n_rad, n_azim);
-            } else {
-                let _ = ai.integrate2d(&f, n_rad, n_azim);
-            }
-        });
-    }
+    frames.par_iter().for_each(|fr| {
+        let data = P::as_f64_slice(fr);
+        if errors {
+            black_box(
+                ai.integrate2d_with_errors_from_slice(&data, shape.0, shape.1, n_rad, n_azim),
+            );
+        } else {
+            black_box(ai.integrate2d_from_slice(&data, shape.0, shape.1, n_rad, n_azim));
+        }
+    });
 }
 
 /// Fast Bitshuffle + LZ4 encoder (with RLE matches for realistic compression on diffraction frames).
@@ -185,10 +207,13 @@ fn encode_bslz4_realistic(raw: &[u8], elem_bytes: usize, block_bytes: usize) -> 
             while i + run < shuf.len() && shuf[i + run] == b {
                 run += 1;
             }
-            if run >= 6 && i + run < shuf.len() {
+            // Enforce standard LZ4 block limits: MFLIMIT = 12, LASTLITERALS = 5.
+            let max_match_end = shuf.len().saturating_sub(5);
+            let clamped_run = (i + run).min(max_match_end).saturating_sub(i);
+            if clamped_run >= 6 && i + 1 + 12 <= shuf.len() {
                 let lit_end = i + 1;
                 let lit_len = lit_end - anchor;
-                let match_len = run - 1;
+                let match_len = clamped_run - 1;
                 let tok_lit = lit_len.min(15) as u8;
                 let tok_mat = (match_len - 4).min(15) as u8;
                 lz4.push((tok_lit << 4) | tok_mat);
@@ -210,7 +235,7 @@ fn encode_bslz4_realistic(raw: &[u8], elem_bytes: usize, block_bytes: usize) -> 
                     }
                     lz4.push(r as u8);
                 }
-                i += run;
+                i += clamped_run;
                 anchor = i;
             } else {
                 i += run;
@@ -247,11 +272,16 @@ fn encode_bslz4_realistic(raw: &[u8], elem_bytes: usize, block_bytes: usize) -> 
     out
 }
 
-#[test]
-#[ignore]
-fn run_metal_benchmarks() {
+fn main() {
     let info = metal_info(0);
-    println!("=== Metal Benchmark Suite (Before vs After on Apple Silicon) ===");
+    if !info.available {
+        eprintln!(
+            "Metal unavailable: {}",
+            info.reason.as_deref().unwrap_or("unknown")
+        );
+        return;
+    }
+    println!("=== Metal Benchmark Suite (Public Per-Frame CPU vs Metal on Apple Silicon) ===");
     println!(
         "Device: {} | Unified: {:?} | Recommended Working Set: {:.1} GiB | Rayon threads: {}",
         info.device_name.as_deref().unwrap_or("?"),
@@ -268,7 +298,7 @@ fn run_metal_benchmarks() {
         "Fixture",
         "Method",
         "Batch",
-        "Layout",
+        "Ent/bin",
         "CPU f64",
         "CPU f32",
         "CPU u16",
@@ -276,7 +306,7 @@ fn run_metal_benchmarks() {
         "Mtl f32",
         "Mtl zc32",
         "Mtl zc16",
-        "Best x"
+        "u16 x"
     );
 
     for fixture_name in ["pilatus", "eiger"] {
@@ -366,13 +396,13 @@ fn run_metal_benchmarks() {
                     .collect();
 
                 let (cpu_f64_ms, _, _) = time_ms(2, repeats, || {
-                    cpu_batch1d(&ai, &single_cpu_plan, &refs_f64, shape, BINS_1D, true);
+                    cpu_batch1d(&single_cpu_plan, &refs_f64, true);
                 });
                 let (cpu_f32_ms, _, _) = time_ms(2, repeats, || {
-                    cpu_batch1d(&ai, &single_cpu_plan, &refs_f32, shape, BINS_1D, true);
+                    cpu_batch1d(&single_cpu_plan, &refs_f32, true);
                 });
                 let (cpu_u16_ms, _, _) = time_ms(2, repeats, || {
-                    cpu_batch1d(&ai, &single_cpu_plan, &refs_u16, shape, BINS_1D, true);
+                    cpu_batch1d_u16(&single_cpu_plan, &refs_u16, true);
                 });
 
                 let mut out_int = vec![0.0_f64; batch * BINS_1D];
@@ -401,7 +431,7 @@ fn run_metal_benchmarks() {
                     fixture_name,
                     format!("{method:?}"),
                     batch,
-                    plan.engine.layout().name(),
+                    plan.table_entries() / BINS_1D,
                     cpu_f64_ms / n,
                     cpu_f32_ms / n,
                     cpu_u16_ms / n,
@@ -424,14 +454,14 @@ fn run_metal_benchmarks() {
         "Fixture",
         "Method",
         "Batch",
-        "Layout",
+        "Ent/bin",
         "CPU f64",
         "CPU f32",
         "CPU u16",
         "Mtl f32",
         "Mtl zc32",
         "Mtl zc16",
-        "Best x"
+        "u16 x"
     );
 
     let (n_rad, n_azim) = (1000usize, 360usize);
@@ -549,7 +579,7 @@ fn run_metal_benchmarks() {
                     fixture_name,
                     format!("{method:?}"),
                     batch,
-                    plan2d.engine.layout().name(),
+                    plan2d.table_entries() / (n_rad * n_azim),
                     cpu_f64_ms / n,
                     cpu_f32_ms / n,
                     cpu_u16_ms / n,
