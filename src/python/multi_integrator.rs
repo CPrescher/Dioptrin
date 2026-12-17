@@ -88,16 +88,12 @@ impl PyMultiIntegrator {
                     .integrate2d_from_slices(&slices, n_radial, n_azimuthal, &options)
             })
             .map_err(PyValueError::new_err)?;
-        let mut output = if let Some(errors) = result.errors {
-            PyIntegrationResult::from_2d_with_errors(
-                result.intensity,
-                errors,
-                n_radial,
-                n_azimuthal,
-            )
-        } else {
-            PyIntegrationResult::from_2d(result.intensity, n_radial, n_azimuthal)
-        };
+        let mut output = PyIntegrationResult::from_2d_opt_errors(
+            result.intensity,
+            result.errors,
+            n_radial,
+            n_azimuthal,
+        );
         output.radial = Some(result.radial);
         output.azimuthal = Some(result.azimuthal);
         Ok(output)

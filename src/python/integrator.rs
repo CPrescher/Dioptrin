@@ -1,7 +1,9 @@
-use numpy::{PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use numpy::{PyReadonlyArray2, PyReadonlyArray3};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyType};
+use std::any::Any;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use crate::batch::{
@@ -18,10 +20,10 @@ use crate::poni::Poni;
 use super::results::{BatchEntry, BatchReceiver, PyBatchIterator, PyIntegrationResult};
 use super::streaming::QueueStream;
 use super::utils::{
-    BatchImageInput, ClassifiedInput, ImageInput, StackImageInput, batch_images, batch2d_images,
-    check_mask_shape, check_polarization_factor, check_positive, check_unit_wavelength,
-    classify_batch_input, extract_array_dims, extract_item_dims, mask_shape, parse_method,
-    parse_unit, poni_from_dict, resolve_workers_threads, validate_integrator_options,
+    BatchImageInput, ClassifiedInput, ImageInput, StackImageInput, alloc_2d_stack_output,
+    batch_images, batch2d_images, check_mask_shape, check_polarization_factor, check_positive,
+    check_unit_wavelength, classify_batch_input, extract_array_dims, extract_item_dims, mask_shape,
+    parse_method, parse_unit, poni_from_dict, resolve_workers_threads, validate_integrator_options,
 };
 
 /// Raise ValueError for an invalid `azimuthal_range=(min, max)` before a batch
@@ -176,6 +178,48 @@ fn parse_sparse_layout(value: &str) -> PyResult<SparseLayout> {
     }
 }
 
+/// Splits a `4 * stride` mutable slice into four equal `stride`-element sub-slices.
+fn split4_mut(chunk: &mut [f64], stride: usize) -> [&mut [f64]; 4] {
+    debug_assert_eq!(chunk.len(), 4 * stride);
+    let (s0, rest) = chunk.split_at_mut(stride);
+    let (s1, rest) = rest.split_at_mut(stride);
+    let (s2, s3) = rest.split_at_mut(stride);
+    [s0, s1, s2, s3]
+}
+
+/// Returns `Some((dim1, dim2))` when `frames` is non-empty and all share the same shape.
+fn uniform_shape<P>(frames: &[(&[P], usize, usize)]) -> Option<(usize, usize)> {
+    let &(_, dim1, dim2) = frames.first()?;
+    frames
+        .iter()
+        .all(|&(_, h, w)| (h, w) == (dim1, dim2))
+        .then_some((dim1, dim2))
+}
+
+/// Unwraps `map_in_pools` outcomes, resuming the first worker panic in input order.
+fn unwrap_pool_outcomes<T>(outcomes: Vec<Result<T, Box<dyn Any + Send>>>) -> Vec<T> {
+    outcomes
+        .into_iter()
+        .map(|outcome| outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
+        .collect()
+}
+
+/// Extracts a non-`f64` 2D C-contiguous NumPy array as an owned `Vec<f64>` and its shape.
+fn extract_f64_vec<P: crate::frame::Pixel + numpy::Element>(
+    array: &PyReadonlyArray2<'_, P>,
+    type_name: &str,
+) -> PyResult<(Vec<f64>, usize, usize)> {
+    let (dim1, dim2) = extract_array_dims(array, type_name)?;
+    let data = array.as_slice()?.iter().map(|&v| v.to_f64()).collect();
+    Ok((data, dim1, dim2))
+}
+
+/// Streaming input target resolved before launching a 1D or 2D streaming task.
+enum StreamTarget {
+    Files(Vec<String>),
+    Queue { queue: QueueStream, total: usize },
+}
+
 #[derive(FromPyObject)]
 pub enum MaskInput<'p> {
     Path(String),
@@ -253,6 +297,124 @@ impl PyIntegrator {
         check_mask_shape(mask_shape(&self.integrator), image, label)
     }
 
+    fn integrator_mut(&mut self) -> PyResult<&mut Integrator> {
+        Arc::get_mut(&mut self.integrator)
+            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))
+    }
+
+    fn extract_batch_frames<'a, P: numpy::Element>(
+        &self,
+        arrays: &'a [PyReadonlyArray2<'_, P>],
+    ) -> PyResult<Vec<(&'a [P], usize, usize)>> {
+        arrays
+            .iter()
+            .enumerate()
+            .map(|(i, array)| {
+                let (dim1, dim2) = extract_item_dims(array, i)?;
+                let slice = array.as_slice().map_err(|err| {
+                    PyValueError::new_err(format!("Array {} must be contiguous: {}", i, err))
+                })?;
+                self.check_mask((dim1, dim2), &format!("images[{i}]"))?;
+                Ok((slice, dim1, dim2))
+            })
+            .collect()
+    }
+
+    fn run_file_batch<T, F>(
+        &self,
+        py: Python<'_>,
+        paths: &[String],
+        task: T,
+        num_workers: usize,
+        num_threads: usize,
+        mut map_ok: F,
+    ) -> Vec<BatchEntry>
+    where
+        T: IntegrationTask + Clone + 'static,
+        T::Output: 'static,
+        F: FnMut(T::Output) -> PyIntegrationResult,
+    {
+        self.process_files(
+            py,
+            paths,
+            Arc::clone(&self.integrator),
+            task,
+            num_workers,
+            num_threads,
+        )
+        .into_iter()
+        .map(|(filename, result)| BatchEntry::from_result(filename, result.map(&mut map_ok)))
+        .collect()
+    }
+
+    fn open_stream_target(
+        &self,
+        images: &Bound<'_, PyAny>,
+        num_workers: usize,
+        num_threads: usize,
+    ) -> PyResult<StreamTarget> {
+        match classify_batch_input(images)? {
+            ClassifiedInput::Paths(paths) => Ok(StreamTarget::Files(paths)),
+            classified => {
+                let (input, total) = self.stream_input(classified)?;
+                let queue = self.open_queue_stream(input, num_workers, num_threads)?;
+                Ok(StreamTarget::Queue { queue, total })
+            }
+        }
+    }
+
+    /// Starts a streaming batch on `target`, wrapping the result channel in a
+    /// [`PyBatchIterator`]. `num_workers` and `num_threads` configure the file
+    /// worker pool for [`StreamTarget::Files`] (queue targets already bound
+    /// their pool in [`Self::open_stream_target`]).
+    fn launch_stream<T, W>(
+        &self,
+        target: StreamTarget,
+        task: T,
+        num_workers: usize,
+        num_threads: usize,
+        wrap: W,
+    ) -> PyResult<PyBatchIterator>
+    where
+        T: IntegrationTask + Clone + 'static,
+        T::Output: 'static,
+        W: FnOnce(Mutex<Receiver<(usize, String, Result<T::Output, String>)>>) -> BatchReceiver,
+    {
+        let integrator = Arc::clone(&self.integrator);
+        match target {
+            StreamTarget::Files(tiff_paths) => {
+                let total = tiff_paths.len();
+                let batch = self.process_files_streaming(
+                    &tiff_paths,
+                    integrator,
+                    task,
+                    num_workers,
+                    num_threads,
+                )?;
+                Ok(PyBatchIterator::new(
+                    wrap(Mutex::new(batch.into_receiver())),
+                    total,
+                ))
+            }
+            StreamTarget::Queue { queue, total } => {
+                let QueueStream {
+                    work_rx,
+                    pool,
+                    stream_error,
+                    control,
+                } = queue;
+                let batch =
+                    process_queue_with_pool(work_rx, integrator, task, pool, Arc::clone(&control));
+                Ok(PyBatchIterator::with_control(
+                    wrap(Mutex::new(batch.into_receiver())),
+                    total,
+                    stream_error,
+                    control,
+                ))
+            }
+        }
+    }
+
     /// Single-frame native-pixel (`f32`/`u16`/`u32`/`i32`) 1D integration.
     fn integrate1d_array_pixels<P: crate::frame::Pixel + numpy::Element>(
         &self,
@@ -280,10 +442,7 @@ impl PyIntegrator {
             } else {
                 let (radial, intensity, errs) =
                     integrator.integrate1d_pixels_from_slice(slice, dim1, dim2, n_points, errors);
-                match errs {
-                    Some(e) => PyIntegrationResult::from_1d_with_errors(radial, intensity, e),
-                    None => PyIntegrationResult::from_1d(radial, intensity),
-                }
+                PyIntegrationResult::from_1d_opt_errors(radial, intensity, errs)
             }
         }))
     }
@@ -313,33 +472,14 @@ impl PyIntegrator {
                 bins.azimuthal_range,
                 bins.errors,
             )?;
-            let result = if let Some((rad, az)) = axes {
-                PyIntegrationResult::from_azimuthal_range_2d(
-                    crate::integration::AzimuthalRange2dResult {
-                        intensity,
-                        errors: errs,
-                        radial: rad,
-                        azimuthal: az,
-                    },
-                    bins.n_radial,
-                    bins.n_azimuthal,
-                )
-            } else {
-                match errs {
-                    Some(e) => PyIntegrationResult::from_2d_with_errors(
-                        intensity,
-                        e,
-                        bins.n_radial,
-                        bins.n_azimuthal,
-                    )
-                    .with_radial(radial),
-                    None => {
-                        PyIntegrationResult::from_2d(intensity, bins.n_radial, bins.n_azimuthal)
-                            .with_radial(radial)
-                    }
-                }
-            };
-            Ok(result)
+            Ok(PyIntegrationResult::from_2d_pixels_output(
+                intensity,
+                errs,
+                axes,
+                bins.n_radial,
+                bins.n_azimuthal,
+                radial.as_deref(),
+            ))
         })
         .map_err(PyValueError::new_err)
     }
@@ -359,28 +499,46 @@ impl PyIntegrator {
             .n_radial
             .checked_mul(bins.n_azimuthal)
             .ok_or_else(|| PyValueError::new_err("n_radial * n_azimuthal overflows usize"))?;
-        let intensity =
-            unsafe { PyArray3::<f64>::new(py, [n_frames, bins.n_azimuthal, bins.n_radial], false) };
-        if n_frames == 0 {
-            return if bins.errors {
-                let err_arr = unsafe {
-                    PyArray3::<f64>::new(py, [0, bins.n_azimuthal, bins.n_radial], false)
-                };
-                Ok((intensity.unbind(), err_arr.unbind())
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind())
-            } else {
-                Ok(intensity.unbind().into_any())
-            };
-        }
 
         use rayon::prelude::*;
         let integrator = &*self.integrator;
 
-        let run_fill = |i_slice: &mut [f64],
-                        mut e_slice: Option<&mut [f64]>|
+        let fill_single = |slice_frames: &[&[P]],
+                           i_dst: &mut [f64],
+                           e_dst: Option<&mut [f64]>|
          -> Result<(), String> {
+            let run_one =
+                |data: &[P], dst_i: &mut [f64], dst_e: Option<&mut [f64]>| -> Result<(), String> {
+                    let (y, e, _) = integrator.integrate2d_pixels_from_slice(
+                        data,
+                        dim1,
+                        dim2,
+                        bins.n_radial,
+                        bins.n_azimuthal,
+                        bins.azimuthal_range,
+                        dst_e.is_some(),
+                    )?;
+                    dst_i.copy_from_slice(&y);
+                    if let Some(dst_e) = dst_e {
+                        dst_e.copy_from_slice(e.as_ref().expect("errors requested"));
+                    }
+                    Ok(())
+                };
+            if let Some(e_dst) = e_dst {
+                slice_frames
+                    .par_iter()
+                    .zip(i_dst.par_chunks_exact_mut(total_bins))
+                    .zip(e_dst.par_chunks_exact_mut(total_bins))
+                    .try_for_each(|((&data, dst_i), dst_e)| run_one(data, dst_i, Some(dst_e)))
+            } else {
+                slice_frames
+                    .par_iter()
+                    .zip(i_dst.par_chunks_exact_mut(total_bins))
+                    .try_for_each(|(&data, dst_i)| run_one(data, dst_i, None))
+            }
+        };
+
+        let run_fill = |i_slice: &mut [f64], e_slice: Option<&mut [f64]>| -> Result<(), String> {
             integrator.prepare2d(
                 dim1,
                 dim2,
@@ -399,176 +557,68 @@ impl PyIntegrator {
                     bins.errors,
                 );
             let n_tiled = if use_tiled { (frames.len() / 4) * 4 } else { 0 };
-
-            if n_tiled > 0 {
-                let (i_tiled, i_tail) = i_slice.split_at_mut(n_tiled * total_bins);
-                if let Some(e_all) = e_slice.as_deref_mut() {
-                    let (e_tiled, e_tail) = e_all.split_at_mut(n_tiled * total_bins);
-                    frames[..n_tiled]
-                        .par_chunks_exact(4)
-                        .zip(i_tiled.par_chunks_exact_mut(4 * total_bins))
-                        .zip(e_tiled.par_chunks_exact_mut(4 * total_bins))
-                        .try_for_each(|((f_chunk, i_chunk), e_chunk)| -> Result<(), String> {
-                            let (y0, rest) = i_chunk.split_at_mut(total_bins);
-                            let (y1, rest) = rest.split_at_mut(total_bins);
-                            let (y2, y3) = rest.split_at_mut(total_bins);
-                            let (e0, rest) = e_chunk.split_at_mut(total_bins);
-                            let (e1, rest) = rest.split_at_mut(total_bins);
-                            let (e2, e3) = rest.split_at_mut(total_bins);
-                            let ok = integrator.try_integrate2d_batch4_into(
-                                [f_chunk[0], f_chunk[1], f_chunk[2], f_chunk[3]],
-                                dim1,
-                                dim2,
-                                bins.n_radial,
-                                bins.n_azimuthal,
-                                bins.azimuthal_range,
-                                [y0, y1, y2, y3],
-                                Some([e0, e1, e2, e3]),
-                                parallel_within,
-                            );
-                            if !ok {
-                                return Err(
-                                    "2D batch4 tiled kernel unexpectedly declined chunk".into()
-                                );
-                            }
-                            Ok(())
-                        })?;
-                    if n_tiled < frames.len() {
-                        frames[n_tiled..]
-                            .par_iter()
-                            .zip(i_tail.par_chunks_exact_mut(total_bins))
-                            .zip(e_tail.par_chunks_exact_mut(total_bins))
-                            .try_for_each(|((&data, dst_i), dst_e)| -> Result<(), String> {
-                                let (y, e, _) = integrator.integrate2d_pixels_from_slice(
-                                    data,
-                                    dim1,
-                                    dim2,
-                                    bins.n_radial,
-                                    bins.n_azimuthal,
-                                    bins.azimuthal_range,
-                                    true,
-                                )?;
-                                dst_i.copy_from_slice(&y);
-                                dst_e.copy_from_slice(e.as_ref().expect("errors requested"));
-                                Ok(())
-                            })?;
-                    }
-                } else {
-                    frames[..n_tiled]
-                        .par_chunks_exact(4)
-                        .zip(i_tiled.par_chunks_exact_mut(4 * total_bins))
-                        .try_for_each(|(f_chunk, i_chunk)| -> Result<(), String> {
-                            let (y0, rest) = i_chunk.split_at_mut(total_bins);
-                            let (y1, rest) = rest.split_at_mut(total_bins);
-                            let (y2, y3) = rest.split_at_mut(total_bins);
-                            let ok = integrator.try_integrate2d_batch4_into(
-                                [f_chunk[0], f_chunk[1], f_chunk[2], f_chunk[3]],
-                                dim1,
-                                dim2,
-                                bins.n_radial,
-                                bins.n_azimuthal,
-                                bins.azimuthal_range,
-                                [y0, y1, y2, y3],
-                                None,
-                                parallel_within,
-                            );
-                            if !ok {
-                                return Err(
-                                    "2D batch4 tiled kernel unexpectedly declined chunk".into()
-                                );
-                            }
-                            Ok(())
-                        })?;
-                    if n_tiled < frames.len() {
-                        frames[n_tiled..]
-                            .par_iter()
-                            .zip(i_tail.par_chunks_exact_mut(total_bins))
-                            .try_for_each(|(&data, dst_i)| -> Result<(), String> {
-                                let (y, _, _) = integrator.integrate2d_pixels_from_slice(
-                                    data,
-                                    dim1,
-                                    dim2,
-                                    bins.n_radial,
-                                    bins.n_azimuthal,
-                                    bins.azimuthal_range,
-                                    false,
-                                )?;
-                                dst_i.copy_from_slice(&y);
-                                Ok(())
-                            })?;
-                    }
+            if n_tiled == 0 {
+                return fill_single(frames, i_slice, e_slice);
+            }
+            let run_tile4 = |f_chunk: &[&[P]],
+                             i_chunk: &mut [f64],
+                             e_chunk: Option<&mut [f64]>|
+             -> Result<(), String> {
+                let ok = integrator.try_integrate2d_batch4_into(
+                    [f_chunk[0], f_chunk[1], f_chunk[2], f_chunk[3]],
+                    dim1,
+                    dim2,
+                    bins.n_radial,
+                    bins.n_azimuthal,
+                    bins.azimuthal_range,
+                    split4_mut(i_chunk, total_bins),
+                    e_chunk.map(|c| split4_mut(c, total_bins)),
+                    parallel_within,
+                );
+                if !ok {
+                    return Err("2D batch4 tiled kernel unexpectedly declined chunk".into());
                 }
-            } else if let Some(e_all) = e_slice.as_deref_mut() {
-                frames
-                    .par_iter()
-                    .zip(i_slice.par_chunks_exact_mut(total_bins))
-                    .zip(e_all.par_chunks_exact_mut(total_bins))
-                    .try_for_each(|((&data, dst_i), dst_e)| -> Result<(), String> {
-                        let (y, e, _) = integrator.integrate2d_pixels_from_slice(
-                            data,
-                            dim1,
-                            dim2,
-                            bins.n_radial,
-                            bins.n_azimuthal,
-                            bins.azimuthal_range,
-                            true,
-                        )?;
-                        dst_i.copy_from_slice(&y);
-                        dst_e.copy_from_slice(e.as_ref().expect("errors requested"));
-                        Ok(())
+                Ok(())
+            };
+            let (i_tiled, i_tail) = i_slice.split_at_mut(n_tiled * total_bins);
+            if let Some(e_all) = e_slice {
+                let (e_tiled, e_tail) = e_all.split_at_mut(n_tiled * total_bins);
+                frames[..n_tiled]
+                    .par_chunks_exact(4)
+                    .zip(i_tiled.par_chunks_exact_mut(4 * total_bins))
+                    .zip(e_tiled.par_chunks_exact_mut(4 * total_bins))
+                    .try_for_each(|((f_chunk, i_chunk), e_chunk)| {
+                        run_tile4(f_chunk, i_chunk, Some(e_chunk))
                     })?;
+                if n_tiled < frames.len() {
+                    fill_single(&frames[n_tiled..], i_tail, Some(e_tail))?;
+                }
             } else {
-                frames
-                    .par_iter()
-                    .zip(i_slice.par_chunks_exact_mut(total_bins))
-                    .try_for_each(|(&data, dst_i)| -> Result<(), String> {
-                        let (y, _, _) = integrator.integrate2d_pixels_from_slice(
-                            data,
-                            dim1,
-                            dim2,
-                            bins.n_radial,
-                            bins.n_azimuthal,
-                            bins.azimuthal_range,
-                            false,
-                        )?;
-                        dst_i.copy_from_slice(&y);
-                        Ok(())
-                    })?;
+                frames[..n_tiled]
+                    .par_chunks_exact(4)
+                    .zip(i_tiled.par_chunks_exact_mut(4 * total_bins))
+                    .try_for_each(|(f_chunk, i_chunk)| run_tile4(f_chunk, i_chunk, None))?;
+                if n_tiled < frames.len() {
+                    fill_single(&frames[n_tiled..], i_tail, None)?;
+                }
             }
             Ok(())
         };
 
-        if bins.errors {
-            let err_arr = unsafe {
-                PyArray3::<f64>::new(py, [n_frames, bins.n_azimuthal, bins.n_radial], false)
-            };
-            {
-                let mut i_rw = intensity.readwrite();
-                let mut e_rw = err_arr.readwrite();
-                let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-                })?;
-                let e_slice = e_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("errors output not contiguous: {e}"))
-                })?;
-                py.detach(|| run_fill(i_slice, Some(e_slice)))
-                    .map_err(PyValueError::new_err)?;
-            }
-            Ok((intensity.unbind(), err_arr.unbind())
-                .into_pyobject(py)?
-                .into_any()
-                .unbind())
-        } else {
-            {
-                let mut i_rw = intensity.readwrite();
-                let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-                })?;
-                py.detach(|| run_fill(i_slice, None))
-                    .map_err(PyValueError::new_err)?;
-            }
-            Ok(intensity.unbind().into_any())
-        }
+        alloc_2d_stack_output(
+            py,
+            n_frames,
+            bins.n_azimuthal,
+            bins.n_radial,
+            bins.errors,
+            |i_slice, e_slice| {
+                if n_frames == 0 {
+                    return Ok(());
+                }
+                py.detach(|| run_fill(i_slice, e_slice))
+                    .map_err(PyValueError::new_err)
+            },
+        )
     }
 
     fn batch2d_stack_3d<P: crate::frame::Pixel + numpy::Element>(
@@ -647,18 +697,7 @@ impl PyIntegrator {
         azimuthal_std: bool,
         split: Option<(usize, usize)>,
     ) -> PyResult<Vec<BatchEntry>> {
-        let frames = arrays
-            .iter()
-            .enumerate()
-            .map(|(i, array)| {
-                let (dim1, dim2) = extract_item_dims(array, i)?;
-                let slice = array.as_slice().map_err(|err| {
-                    PyValueError::new_err(format!("Array {} must be contiguous: {}", i, err))
-                })?;
-                self.check_mask((dim1, dim2), &format!("images[{i}]"))?;
-                Ok((slice, dim1, dim2))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let frames = self.extract_batch_frames(arrays)?;
 
         use rayon::prelude::*;
         let integrator = &*self.integrator;
@@ -673,23 +712,14 @@ impl PyIntegrator {
             } else {
                 let (radial, intensity, errs) =
                     integrator.integrate1d_pixels_from_slice(data, dim1, dim2, n_points, errors);
-                match errs {
-                    Some(e) => PyIntegrationResult::from_1d_with_errors(radial, intensity, e),
-                    None => PyIntegrationResult::from_1d(radial, intensity),
-                }
+                PyIntegrationResult::from_1d_opt_errors(radial, intensity, errs)
             };
-            BatchEntry {
-                filename: format!("array[{}]", i),
-                result: Some(integration_result),
-                error: None,
-            }
+            BatchEntry::ok(format!("array[{}]", i), integration_result)
         };
 
         if let Some((num_workers, num_threads)) = split {
             let prepare = || {
-                if let Some(&(_, dim1, dim2)) = frames.first()
-                    && frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2))
-                {
+                if let Some((dim1, dim2)) = uniform_shape(&frames) {
                     integrator.prepare1d(dim1, dim2, n_points);
                 }
             };
@@ -707,18 +737,11 @@ impl PyIntegrator {
                     })
                 })
                 .map_err(PyValueError::new_err)?;
-            return Ok(outcomes
-                .into_iter()
-                .map(|outcome| outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
-                .collect());
+            return Ok(unwrap_pool_outcomes(outcomes));
         }
 
         let results = py.detach(|| {
-            let uniform = frames
-                .first()
-                .filter(|&&(_, dim1, dim2)| frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2)))
-                .map(|&(_, dim1, dim2)| (dim1, dim2));
-            if let Some((dim1, dim2)) = uniform {
+            if let Some((dim1, dim2)) = uniform_shape(&frames) {
                 integrator.prepare1d(dim1, dim2, n_points);
                 if !azimuthal_std
                     && frames.len() >= 4
@@ -745,17 +768,12 @@ impl PyIntegrator {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(j, (radial, intensity, errs))| {
-                                    let res = match errs {
-                                        Some(e) => PyIntegrationResult::from_1d_with_errors(
-                                            radial, intensity, e,
+                                    BatchEntry::ok(
+                                        format!("array[{}]", base + j),
+                                        PyIntegrationResult::from_1d_opt_errors(
+                                            radial, intensity, errs,
                                         ),
-                                        None => PyIntegrationResult::from_1d(radial, intensity),
-                                    };
-                                    BatchEntry {
-                                        filename: format!("array[{}]", base + j),
-                                        result: Some(res),
-                                        error: None,
-                                    }
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -800,80 +818,37 @@ impl PyIntegrator {
         radial: Option<Vec<f64>>,
         split: Option<(usize, usize)>,
     ) -> PyResult<Vec<BatchEntry>> {
-        let frames = arrays
-            .iter()
-            .enumerate()
-            .map(|(i, array)| {
-                let (dim1, dim2) = extract_item_dims(array, i)?;
-                let slice = array.as_slice().map_err(|err| {
-                    PyValueError::new_err(format!("Array {} must be contiguous: {}", i, err))
-                })?;
-                self.check_mask((dim1, dim2), &format!("images[{i}]"))?;
-                Ok((slice, dim1, dim2))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let frames = self.extract_batch_frames(arrays)?;
 
         use rayon::prelude::*;
         let integrator = &*self.integrator;
         let integrate = |i: usize| {
             let (data, dim1, dim2) = frames[i];
-            let filename = format!("array[{}]", i);
-            match integrator.integrate2d_pixels_from_slice(
-                data,
-                dim1,
-                dim2,
-                bins.n_radial,
-                bins.n_azimuthal,
-                bins.azimuthal_range,
-                bins.errors,
-            ) {
-                Ok((intensity, errs, axes)) => {
-                    let result = if let Some((rad, az)) = axes {
-                        PyIntegrationResult::from_azimuthal_range_2d(
-                            crate::integration::AzimuthalRange2dResult {
-                                intensity,
-                                errors: errs,
-                                radial: rad,
-                                azimuthal: az,
-                            },
-                            bins.n_radial,
-                            bins.n_azimuthal,
-                        )
-                    } else {
-                        match errs {
-                            Some(e) => PyIntegrationResult::from_2d_with_errors(
-                                intensity,
-                                e,
-                                bins.n_radial,
-                                bins.n_azimuthal,
-                            )
-                            .with_radial(radial.clone()),
-                            None => PyIntegrationResult::from_2d(
-                                intensity,
-                                bins.n_radial,
-                                bins.n_azimuthal,
-                            )
-                            .with_radial(radial.clone()),
-                        }
-                    };
-                    BatchEntry {
-                        filename,
-                        result: Some(result),
-                        error: None,
-                    }
-                }
-                Err(error) => BatchEntry {
-                    filename,
-                    result: None,
-                    error: Some(error),
-                },
-            }
+            let res = integrator
+                .integrate2d_pixels_from_slice(
+                    data,
+                    dim1,
+                    dim2,
+                    bins.n_radial,
+                    bins.n_azimuthal,
+                    bins.azimuthal_range,
+                    bins.errors,
+                )
+                .map(|(intensity, errs, axes)| {
+                    PyIntegrationResult::from_2d_pixels_output(
+                        intensity,
+                        errs,
+                        axes,
+                        bins.n_radial,
+                        bins.n_azimuthal,
+                        radial.as_deref(),
+                    )
+                });
+            BatchEntry::from_result(format!("array[{}]", i), res)
         };
         // Build the table once before the frames run, when they share a shape.
         let prepare = || {
-            if let Some(&(_, dim1, dim2)) = frames.first()
-                && frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2))
-            {
+            if let Some((dim1, dim2)) = uniform_shape(&frames) {
                 integrator.prepare2d(
                     dim1,
                     dim2,
@@ -886,13 +861,7 @@ impl PyIntegrator {
         let Some((workers, threads)) = split else {
             return Ok(py.detach(|| {
                 prepare();
-                let uniform = frames
-                    .first()
-                    .filter(|&&(_, dim1, dim2)| {
-                        frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2))
-                    })
-                    .map(|&(_, dim1, dim2)| (dim1, dim2));
-                if let Some((dim1, dim2)) = uniform
+                if let Some((dim1, dim2)) = uniform_shape(&frames)
                     && frames.len() >= 4
                     && integrator.can_integrate2d_batch4(
                         dim1,
@@ -935,39 +904,17 @@ impl PyIntegrator {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(j, (intensity, errs))| {
-                                    let res = if let Some((ref rad, ref az)) = az_axes {
-                                        PyIntegrationResult::from_azimuthal_range_2d(
-                                            crate::integration::AzimuthalRange2dResult {
-                                                intensity,
-                                                errors: errs,
-                                                radial: rad.clone(),
-                                                azimuthal: az.clone(),
-                                            },
+                                    BatchEntry::ok(
+                                        format!("array[{}]", base + j),
+                                        PyIntegrationResult::from_2d_pixels_output(
+                                            intensity,
+                                            errs,
+                                            az_axes.clone(),
                                             bins.n_radial,
                                             bins.n_azimuthal,
-                                        )
-                                    } else {
-                                        match errs {
-                                            Some(e) => PyIntegrationResult::from_2d_with_errors(
-                                                intensity,
-                                                e,
-                                                bins.n_radial,
-                                                bins.n_azimuthal,
-                                            )
-                                            .with_radial(radial.clone()),
-                                            None => PyIntegrationResult::from_2d(
-                                                intensity,
-                                                bins.n_radial,
-                                                bins.n_azimuthal,
-                                            )
-                                            .with_radial(radial.clone()),
-                                        }
-                                    };
-                                    BatchEntry {
-                                        filename: format!("array[{}]", base + j),
-                                        result: Some(res),
-                                        error: None,
-                                    }
+                                            radial.as_deref(),
+                                        ),
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -984,10 +931,7 @@ impl PyIntegrator {
             .detach(|| map_in_pools(frames.len(), workers, threads, prepare, integrate))
             .map_err(PyValueError::new_err)?;
         // Re-raise the first panic in input order, as the default path would.
-        Ok(outcomes
-            .into_iter()
-            .map(|outcome| outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
-            .collect())
+        Ok(unwrap_pool_outcomes(outcomes))
     }
 }
 
@@ -1432,23 +1376,19 @@ impl PyIntegrator {
                 run(slice, dim1, dim2)
             }
             ImageInput::ArrayF32(array) => {
-                let (dim1, dim2) = extract_array_dims(&array, "float32")?;
-                let data: Vec<f64> = array.as_slice()?.iter().map(|&v| f64::from(v)).collect();
+                let (data, dim1, dim2) = extract_f64_vec(&array, "float32")?;
                 run(&data, dim1, dim2)
             }
             ImageInput::ArrayU16(array) => {
-                let (dim1, dim2) = extract_array_dims(&array, "uint16")?;
-                let data: Vec<f64> = array.as_slice()?.iter().map(|&v| f64::from(v)).collect();
+                let (data, dim1, dim2) = extract_f64_vec(&array, "uint16")?;
                 run(&data, dim1, dim2)
             }
             ImageInput::ArrayU32(array) => {
-                let (dim1, dim2) = extract_array_dims(&array, "uint32")?;
-                let data: Vec<f64> = array.as_slice()?.iter().map(|&v| f64::from(v)).collect();
+                let (data, dim1, dim2) = extract_f64_vec(&array, "uint32")?;
                 run(&data, dim1, dim2)
             }
             ImageInput::ArrayI32(array) => {
-                let (dim1, dim2) = extract_array_dims(&array, "int32")?;
-                let data: Vec<f64> = array.as_slice()?.iter().map(|&v| f64::from(v)).collect();
+                let (data, dim1, dim2) = extract_f64_vec(&array, "int32")?;
                 run(&data, dim1, dim2)
             }
         }
@@ -1600,9 +1540,7 @@ impl PyIntegrator {
     /// LUTs/geometry are unchanged. Histogram and azimuthal_std keep their
     /// existing algorithms. Cannot be changed while an async batch is in use.
     fn set_fast_math(&mut self, enabled: bool) -> PyResult<()> {
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
-        integrator.set_fast_math(enabled);
+        self.integrator_mut()?.set_fast_math(enabled);
         Ok(())
     }
 
@@ -1616,9 +1554,7 @@ impl PyIntegrator {
     }
     fn set_sparse_layout(&mut self, layout: &str) -> PyResult<()> {
         let layout = parse_sparse_layout(layout)?;
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
-        integrator.set_sparse_layout(layout);
+        self.integrator_mut()?.set_sparse_layout(layout);
         Ok(())
     }
 
@@ -1635,9 +1571,7 @@ impl PyIntegrator {
     /// Fixed mode supports edits; dynamic mode avoids rebuilding per-frame tables.
     fn set_mask_mode(&mut self, mode: &str) -> PyResult<()> {
         let mode = parse_mask_mode(mode)?;
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
-        integrator.set_mask_mode(mode);
+        self.integrator_mut()?.set_mask_mode(mode);
         Ok(())
     }
 
@@ -1661,9 +1595,7 @@ impl PyIntegrator {
     #[pyo3(signature = (method, n_ss=None))]
     fn set_method(&mut self, method: &str, n_ss: Option<usize>) -> PyResult<()> {
         let method = parse_method(Some(method), n_ss)?;
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
-        integrator.set_method(method);
+        self.integrator_mut()?.set_method(method);
         Ok(())
     }
 
@@ -1686,9 +1618,8 @@ impl PyIntegrator {
     /// ```
     fn set_polarization_factor(&mut self, polarization_factor: Option<f64>) -> PyResult<()> {
         check_polarization_factor(polarization_factor)?;
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
-        integrator.set_polarization_factor(polarization_factor);
+        self.integrator_mut()?
+            .set_polarization_factor(polarization_factor);
         Ok(())
     }
 
@@ -1710,8 +1641,7 @@ impl PyIntegrator {
     ///     integrator.set_unit("q_A^-1")  # Switch to q-space in inverse Angstroms
     /// ```
     fn set_unit(&mut self, unit: &str) -> PyResult<()> {
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
+        let integrator = self.integrator_mut()?;
         let unit = parse_unit(Some(unit))?;
         check_unit_wavelength(unit, integrator.geometry().poni.wavelength)?;
         integrator.set_radial_unit(unit);
@@ -1748,8 +1678,7 @@ impl PyIntegrator {
     /// ```
     #[pyo3(signature = (mask))]
     fn set_mask(&mut self, mask: Option<MaskInput>) -> PyResult<()> {
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
+        let integrator = self.integrator_mut()?;
 
         match mask {
             Some(MaskInput::Path(path)) => {
@@ -1791,9 +1720,7 @@ impl PyIntegrator {
     /// integrator.clear_mask()
     /// ```
     fn clear_mask(&mut self) -> PyResult<()> {
-        let integrator = Arc::get_mut(&mut self.integrator)
-            .ok_or_else(|| PyValueError::new_err("Integrator is in use by a batch operation"))?;
-        integrator.clear_mask();
+        self.integrator_mut()?.clear_mask();
         Ok(())
     }
 
@@ -1888,106 +1815,43 @@ impl PyIntegrator {
                         n_bins: n_points,
                         errors,
                     };
-                    return Ok(self
-                        .process_files(
-                            py,
-                            &tiff_paths,
-                            Arc::clone(&self.integrator),
-                            task,
-                            num_workers,
-                            num_threads,
-                        )
-                        .into_iter()
-                        .map(|(filename, result)| match result {
-                            Ok(result) => BatchEntry {
-                                filename,
-                                result: Some(PyIntegrationResult::from_azimuthal(result)),
-                                error: None,
-                            },
-                            Err(error) => BatchEntry {
-                                filename,
-                                result: None,
-                                error: Some(error),
-                            },
-                        })
-                        .collect());
-                }
-                // Original file-based processing
-                if errors {
-                    let task = Integration1DWithErrors { n_bins: n_points };
-                    let results = self.process_files(
+                    Ok(self.run_file_batch(
                         py,
                         &tiff_paths,
-                        Arc::clone(&self.integrator),
                         task,
                         num_workers,
                         num_threads,
-                    );
-                    Ok(results
-                        .into_iter()
-                        .map(|(filename, result)| match result {
-                            Ok((radial, intensity, errs)) => BatchEntry {
-                                filename,
-                                result: Some(PyIntegrationResult::from_1d_with_errors(
-                                    radial, intensity, errs,
-                                )),
-                                error: None,
-                            },
-                            Err(err) => BatchEntry {
-                                filename,
-                                result: None,
-                                error: Some(err),
-                            },
-                        })
-                        .collect())
+                        PyIntegrationResult::from_azimuthal,
+                    ))
+                } else if errors {
+                    let task = Integration1DWithErrors { n_bins: n_points };
+                    Ok(self.run_file_batch(
+                        py,
+                        &tiff_paths,
+                        task,
+                        num_workers,
+                        num_threads,
+                        |(radial, intensity, errs)| {
+                            PyIntegrationResult::from_1d_with_errors(radial, intensity, errs)
+                        },
+                    ))
                 } else {
                     let task = Integration1D { n_bins: n_points };
-                    let results = self.process_files(
+                    Ok(self.run_file_batch(
                         py,
                         &tiff_paths,
-                        Arc::clone(&self.integrator),
                         task,
                         num_workers,
                         num_threads,
-                    );
-                    Ok(results
-                        .into_iter()
-                        .map(|(filename, result)| match result {
-                            Ok((radial, intensity)) => BatchEntry {
-                                filename,
-                                result: Some(PyIntegrationResult::from_1d(radial, intensity)),
-                                error: None,
-                            },
-                            Err(err) => BatchEntry {
-                                filename,
-                                result: None,
-                                error: Some(err),
-                            },
-                        })
-                        .collect())
+                        |(radial, intensity)| PyIntegrationResult::from_1d(radial, intensity),
+                    ))
                 }
             }
             BatchImageInput::Arrays(arrays) => {
                 // Keep every PyReadonlyArray guard alive until Rayon finishes.
                 // Only plain Rust slices/dimensions cross into native workers;
                 // no Python objects or borrowed data escape this synchronous call.
-                let frames: Result<Vec<_>, PyErr> = arrays
-                    .iter()
-                    .enumerate()
-                    .map(|(i, array)| {
-                        let (dim1, dim2) = extract_item_dims(array, i)?;
-                        let slice = array.as_slice().map_err(|err| {
-                            PyValueError::new_err(format!(
-                                "Array {} must be contiguous: {}",
-                                i, err
-                            ))
-                        })?;
-                        self.check_mask((dim1, dim2), &format!("images[{i}]"))?;
-                        Ok((slice, dim1, dim2))
-                    })
-                    .collect();
-
-                let frames = frames?;
+                let frames = self.extract_batch_frames(&arrays)?;
 
                 // Process frames in parallel using rayon
                 use rayon::prelude::*;
@@ -2017,11 +1881,7 @@ impl PyIntegrator {
                         PyIntegrationResult::from_1d(radial, intensity)
                     };
 
-                    BatchEntry {
-                        filename: format!("array[{}]", i),
-                        result: Some(integration_result),
-                        error: None,
-                    }
+                    BatchEntry::ok(format!("array[{}]", i), integration_result)
                 };
                 if split_requested {
                     // At most `num_workers` frames at a time, each on its own
@@ -2035,9 +1895,7 @@ impl PyIntegrator {
                     // were optimised (pixel_split/pyfai_full up to 20% slower
                     // on every 1D path, default ones included).
                     let prepare = || {
-                        if let Some(&(_, dim1, dim2)) = frames.first()
-                            && frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2))
-                        {
+                        if let Some((dim1, dim2)) = uniform_shape(&frames) {
                             self.integrator.prepare1d(dim1, dim2, n_points);
                         }
                     };
@@ -2057,24 +1915,13 @@ impl PyIntegrator {
                         .map_err(PyValueError::new_err)?;
                     // Re-raise the first panic in input order, as the global
                     // pool path would.
-                    return Ok(outcomes
-                        .into_iter()
-                        .map(|outcome| {
-                            outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-                        })
-                        .collect());
+                    return Ok(unwrap_pool_outcomes(outcomes));
                 }
                 // Release the GIL while the workers run (see `process_files`).
                 // `frames` holds only plain slices whose borrow guards live in
                 // `arrays`, which outlives this region.
                 let results = py.detach(|| {
-                    let uniform = frames
-                        .first()
-                        .filter(|&&(_, dim1, dim2)| {
-                            frames.iter().all(|&(_, h, w)| (h, w) == (dim1, dim2))
-                        })
-                        .map(|&(_, dim1, dim2)| (dim1, dim2));
-                    if let Some((dim1, dim2)) = uniform {
+                    if let Some((dim1, dim2)) = uniform_shape(&frames) {
                         self.integrator.prepare1d(dim1, dim2, n_points);
                         if !azimuthal_std
                             && frames.len() >= 4
@@ -2105,21 +1952,12 @@ impl PyIntegrator {
                                         .into_iter()
                                         .enumerate()
                                         .map(|(j, (radial, intensity, errs))| {
-                                            let res = match errs {
-                                                Some(e) => {
-                                                    PyIntegrationResult::from_1d_with_errors(
-                                                        radial, intensity, e,
-                                                    )
-                                                }
-                                                None => {
-                                                    PyIntegrationResult::from_1d(radial, intensity)
-                                                }
-                                            };
-                                            BatchEntry {
-                                                filename: format!("array[{}]", base + j),
-                                                result: Some(res),
-                                                error: None,
-                                            }
+                                            BatchEntry::ok(
+                                                format!("array[{}]", base + j),
+                                                PyIntegrationResult::from_1d_opt_errors(
+                                                    radial, intensity, errs,
+                                                ),
+                                            )
                                         })
                                         .collect::<Vec<_>>()
                                 })
@@ -2223,123 +2061,35 @@ impl PyIntegrator {
     ) -> PyResult<PyBatchIterator> {
         check_positive("n_points", n_points)?;
         let (num_workers, num_threads) = resolve_workers_threads(num_workers, num_threads)?;
+        let target = self.open_stream_target(images, num_workers, num_threads)?;
 
-        match classify_batch_input(images)? {
-            ClassifiedInput::Paths(tiff_paths) => {
-                // File-based streaming
-                let total = tiff_paths.len();
-
-                if azimuthal_std {
-                    let task = Integration1DWithAzimuthalStd {
-                        n_bins: n_points,
-                        errors,
-                    };
-                    let batch = self.process_files_streaming(
-                        &tiff_paths,
-                        Arc::clone(&self.integrator),
-                        task,
-                        num_workers,
-                        num_threads,
-                    )?;
-                    return Ok(PyBatchIterator::new(
-                        BatchReceiver::Integration1DWithAzimuthalStd(Mutex::new(
-                            batch.into_receiver(),
-                        )),
-                        total,
-                    ));
-                }
-                if errors {
-                    let task = Integration1DWithErrors { n_bins: n_points };
-                    let batch = self.process_files_streaming(
-                        &tiff_paths,
-                        Arc::clone(&self.integrator),
-                        task,
-                        num_workers,
-                        num_threads,
-                    )?;
-                    Ok(PyBatchIterator::new(
-                        BatchReceiver::Integration1DWithErrors(Mutex::new(batch.into_receiver())),
-                        total,
-                    ))
-                } else {
-                    let task = Integration1D { n_bins: n_points };
-                    let batch = self.process_files_streaming(
-                        &tiff_paths,
-                        Arc::clone(&self.integrator),
-                        task,
-                        num_workers,
-                        num_threads,
-                    )?;
-                    Ok(PyBatchIterator::new(
-                        BatchReceiver::Integration1D(Mutex::new(batch.into_receiver())),
-                        total,
-                    ))
-                }
-            }
-            classified => {
-                // Arrays or an iterator: a producer thread pulls items lazily.
-                let (input, total) = self.stream_input(classified)?;
-                let QueueStream {
-                    work_rx,
-                    pool,
-                    stream_error,
-                    control,
-                } = self.open_queue_stream(input, num_workers, num_threads)?;
-
-                let integrator = Arc::clone(&self.integrator);
-                if azimuthal_std {
-                    let task = Integration1DWithAzimuthalStd {
-                        n_bins: n_points,
-                        errors,
-                    };
-                    let batch = process_queue_with_pool(
-                        work_rx,
-                        integrator,
-                        task,
-                        pool,
-                        Arc::clone(&control),
-                    );
-                    return Ok(PyBatchIterator::with_control(
-                        BatchReceiver::Integration1DWithAzimuthalStd(Mutex::new(
-                            batch.into_receiver(),
-                        )),
-                        total,
-                        stream_error.clone(),
-                        Arc::clone(&control),
-                    ));
-                }
-                if errors {
-                    let task = Integration1DWithErrors { n_bins: n_points };
-                    let batch = process_queue_with_pool(
-                        work_rx,
-                        integrator,
-                        task,
-                        pool,
-                        Arc::clone(&control),
-                    );
-                    Ok(PyBatchIterator::with_control(
-                        BatchReceiver::Integration1DWithErrors(Mutex::new(batch.into_receiver())),
-                        total,
-                        stream_error.clone(),
-                        Arc::clone(&control),
-                    ))
-                } else {
-                    let task = Integration1D { n_bins: n_points };
-                    let batch = process_queue_with_pool(
-                        work_rx,
-                        integrator,
-                        task,
-                        pool,
-                        Arc::clone(&control),
-                    );
-                    Ok(PyBatchIterator::with_control(
-                        BatchReceiver::Integration1D(Mutex::new(batch.into_receiver())),
-                        total,
-                        stream_error.clone(),
-                        Arc::clone(&control),
-                    ))
-                }
-            }
+        if azimuthal_std {
+            self.launch_stream(
+                target,
+                Integration1DWithAzimuthalStd {
+                    n_bins: n_points,
+                    errors,
+                },
+                num_workers,
+                num_threads,
+                BatchReceiver::Integration1DWithAzimuthalStd,
+            )
+        } else if errors {
+            self.launch_stream(
+                target,
+                Integration1DWithErrors { n_bins: n_points },
+                num_workers,
+                num_threads,
+                BatchReceiver::Integration1DWithErrors,
+            )
+        } else {
+            self.launch_stream(
+                target,
+                Integration1D { n_bins: n_points },
+                num_workers,
+                num_threads,
+                BatchReceiver::Integration1D,
+            )
         }
     }
 
@@ -2445,130 +2195,61 @@ impl PyIntegrator {
         let split_requested = num_workers.is_some() || num_threads.is_some();
         let (num_workers, num_threads) = resolve_workers_threads(num_workers, num_threads)?;
         validate_azimuthal_range(azimuthal_range, n_azimuthal)?;
+        let bins = Bins2d {
+            n_radial,
+            n_azimuthal,
+            errors,
+            azimuthal_range,
+        };
+        let split = split_requested.then_some((num_workers, num_threads));
         let tiff_paths = match tiff_paths {
             BatchImageInput::Paths(paths) => paths,
             BatchImageInput::Arrays(arrays) => {
-                let bins = Bins2d {
-                    n_radial,
-                    n_azimuthal,
-                    errors,
-                    azimuthal_range,
-                };
-                let split = split_requested.then_some((num_workers, num_threads));
                 return self.batch2d_arrays(py, &arrays, bins, radial, split);
             }
             BatchImageInput::ArraysF32(arrays) => {
-                let bins = Bins2d {
-                    n_radial,
-                    n_azimuthal,
-                    errors,
-                    azimuthal_range,
-                };
-                let split = split_requested.then_some((num_workers, num_threads));
                 return self.batch2d_arrays(py, &arrays, bins, radial, split);
             }
             BatchImageInput::ArraysU16(arrays) => {
-                let bins = Bins2d {
-                    n_radial,
-                    n_azimuthal,
-                    errors,
-                    azimuthal_range,
-                };
-                let split = split_requested.then_some((num_workers, num_threads));
                 return self.batch2d_arrays(py, &arrays, bins, radial, split);
             }
             BatchImageInput::ArraysU32(arrays) => {
-                let bins = Bins2d {
-                    n_radial,
-                    n_azimuthal,
-                    errors,
-                    azimuthal_range,
-                };
-                let split = split_requested.then_some((num_workers, num_threads));
                 return self.batch2d_arrays(py, &arrays, bins, radial, split);
             }
             BatchImageInput::ArraysI32(arrays) => {
-                let bins = Bins2d {
-                    n_radial,
-                    n_azimuthal,
-                    errors,
-                    azimuthal_range,
-                };
-                let split = split_requested.then_some((num_workers, num_threads));
                 return self.batch2d_arrays(py, &arrays, bins, radial, split);
             }
         };
 
         match (errors, azimuthal_range) {
-            (false, None) => {
-                let task = Integration2D {
+            (false, None) => Ok(self.run_file_batch(
+                py,
+                &tiff_paths,
+                Integration2D {
                     n_radial,
                     n_azimuthal,
-                };
-                let results = self.process_files(
-                    py,
-                    &tiff_paths,
-                    Arc::clone(&self.integrator),
-                    task,
-                    num_workers,
-                    num_threads,
-                );
-                Ok(results
-                    .into_iter()
-                    .map(|(filename, result)| match result {
-                        Ok(intensity) => BatchEntry {
-                            filename,
-                            result: Some(
-                                PyIntegrationResult::from_2d(intensity, n_radial, n_azimuthal)
-                                    .with_radial(radial.clone()),
-                            ),
-                            error: None,
-                        },
-                        Err(err) => BatchEntry {
-                            filename,
-                            result: None,
-                            error: Some(err),
-                        },
-                    })
-                    .collect())
-            }
-            (true, None) => {
-                let task = Integration2DWithErrors {
+                },
+                num_workers,
+                num_threads,
+                |intensity| {
+                    PyIntegrationResult::from_2d(intensity, n_radial, n_azimuthal)
+                        .with_radial(radial.clone())
+                },
+            )),
+            (true, None) => Ok(self.run_file_batch(
+                py,
+                &tiff_paths,
+                Integration2DWithErrors {
                     n_radial,
                     n_azimuthal,
-                };
-                let results = self.process_files(
-                    py,
-                    &tiff_paths,
-                    Arc::clone(&self.integrator),
-                    task,
-                    num_workers,
-                    num_threads,
-                );
-                Ok(results
-                    .into_iter()
-                    .map(|(filename, result)| match result {
-                        Ok((intensity, errs)) => BatchEntry {
-                            filename,
-                            result: Some(
-                                PyIntegrationResult::from_2d_with_errors(
-                                    intensity,
-                                    errs,
-                                    n_radial,
-                                    n_azimuthal,
-                                )
-                                .with_radial(radial.clone()),
-                            ),
-                            error: None,
-                        },
-                        Err(err) => BatchEntry {
-                            filename,
-                            result: None,
-                            error: Some(err),
-                        },
-                    })
-                    .collect())
-            }
+                },
+                num_workers,
+                num_threads,
+                |(intensity, errs)| {
+                    PyIntegrationResult::from_2d_with_errors(intensity, errs, n_radial, n_azimuthal)
+                        .with_radial(radial.clone())
+                },
+            )),
             (errors, Some((azimuthal_min, azimuthal_max))) => {
                 let task = Integration2DOnAzimuthalRange {
                     n_radial,
@@ -2726,155 +2407,56 @@ impl PyIntegrator {
         let (num_workers, num_threads) = resolve_workers_threads(num_workers, num_threads)?;
         validate_azimuthal_range(azimuthal_range, n_azimuthal)?;
 
-        let classified = classify_batch_input(images)?;
-
-        // For paths (backward compat), use process_files_streaming directly
-        if let ClassifiedInput::Paths(ref tiff_paths) = classified {
-            let total = tiff_paths.len();
-
-            return match (errors, azimuthal_range) {
-                (false, None) => {
-                    let task = Integration2D {
-                        n_radial,
-                        n_azimuthal,
-                    };
-                    let batch = self.process_files_streaming(
-                        tiff_paths,
-                        Arc::clone(&self.integrator),
-                        task,
-                        num_workers,
-                        num_threads,
-                    )?;
-                    Ok(PyBatchIterator::new(
-                        BatchReceiver::Integration2D {
-                            receiver: Mutex::new(batch.into_receiver()),
-                            n_radial,
-                            n_azimuthal,
-                            radial: radial.clone(),
-                        },
-                        total,
-                    ))
-                }
-                (true, None) => {
-                    let task = Integration2DWithErrors {
-                        n_radial,
-                        n_azimuthal,
-                    };
-                    let batch = self.process_files_streaming(
-                        tiff_paths,
-                        Arc::clone(&self.integrator),
-                        task,
-                        num_workers,
-                        num_threads,
-                    )?;
-                    Ok(PyBatchIterator::new(
-                        BatchReceiver::Integration2DWithErrors {
-                            receiver: Mutex::new(batch.into_receiver()),
-                            n_radial,
-                            n_azimuthal,
-                            radial: radial.clone(),
-                        },
-                        total,
-                    ))
-                }
-                (errors, Some((azimuthal_min, azimuthal_max))) => {
-                    let task = Integration2DOnAzimuthalRange {
-                        n_radial,
-                        n_azimuthal,
-                        azimuthal_min,
-                        azimuthal_max,
-                        errors,
-                    };
-                    let batch = self.process_files_streaming(
-                        tiff_paths,
-                        Arc::clone(&self.integrator),
-                        task,
-                        num_workers,
-                        num_threads,
-                    )?;
-                    Ok(PyBatchIterator::new(
-                        BatchReceiver::Integration2DOnAzimuthalRange {
-                            receiver: Mutex::new(batch.into_receiver()),
-                            n_radial,
-                            n_azimuthal,
-                        },
-                        total,
-                    ))
-                }
-            };
-        }
-
-        // Arrays or an iterator: a producer thread pulls items lazily.
-        let (input, total) = self.stream_input(classified)?;
-        let QueueStream {
-            work_rx,
-            pool,
-            stream_error,
-            control,
-        } = self.open_queue_stream(input, num_workers, num_threads)?;
-
-        let integrator = Arc::clone(&self.integrator);
+        let target = self.open_stream_target(images, num_workers, num_threads)?;
 
         match (errors, azimuthal_range) {
-            (false, None) => {
-                let task = Integration2D {
+            (false, None) => self.launch_stream(
+                target,
+                Integration2D {
                     n_radial,
                     n_azimuthal,
-                };
-                let batch =
-                    process_queue_with_pool(work_rx, integrator, task, pool, Arc::clone(&control));
-                Ok(PyBatchIterator::with_control(
-                    BatchReceiver::Integration2D {
-                        receiver: Mutex::new(batch.into_receiver()),
-                        n_radial,
-                        n_azimuthal,
-                        radial: radial.clone(),
-                    },
-                    total,
-                    stream_error.clone(),
-                    Arc::clone(&control),
-                ))
-            }
-            (true, None) => {
-                let task = Integration2DWithErrors {
+                },
+                num_workers,
+                num_threads,
+                |receiver| BatchReceiver::Integration2D {
+                    receiver,
                     n_radial,
                     n_azimuthal,
-                };
-                let batch =
-                    process_queue_with_pool(work_rx, integrator, task, pool, Arc::clone(&control));
-                Ok(PyBatchIterator::with_control(
-                    BatchReceiver::Integration2DWithErrors {
-                        receiver: Mutex::new(batch.into_receiver()),
-                        n_radial,
-                        n_azimuthal,
-                        radial: radial.clone(),
-                    },
-                    total,
-                    stream_error.clone(),
-                    Arc::clone(&control),
-                ))
-            }
-            (errors, Some((azimuthal_min, azimuthal_max))) => {
-                let task = Integration2DOnAzimuthalRange {
+                    radial,
+                },
+            ),
+            (true, None) => self.launch_stream(
+                target,
+                Integration2DWithErrors {
+                    n_radial,
+                    n_azimuthal,
+                },
+                num_workers,
+                num_threads,
+                |receiver| BatchReceiver::Integration2DWithErrors {
+                    receiver,
+                    n_radial,
+                    n_azimuthal,
+                    radial,
+                },
+            ),
+            (errors, Some((azimuthal_min, azimuthal_max))) => self.launch_stream(
+                target,
+                Integration2DOnAzimuthalRange {
                     n_radial,
                     n_azimuthal,
                     azimuthal_min,
                     azimuthal_max,
                     errors,
-                };
-                let batch =
-                    process_queue_with_pool(work_rx, integrator, task, pool, Arc::clone(&control));
-                Ok(PyBatchIterator::with_control(
-                    BatchReceiver::Integration2DOnAzimuthalRange {
-                        receiver: Mutex::new(batch.into_receiver()),
-                        n_radial,
-                        n_azimuthal,
-                    },
-                    total,
-                    stream_error.clone(),
-                    Arc::clone(&control),
-                ))
-            }
+                },
+                num_workers,
+                num_threads,
+                |receiver| BatchReceiver::Integration2DOnAzimuthalRange {
+                    receiver,
+                    n_radial,
+                    n_azimuthal,
+                },
+            ),
         }
     }
 }

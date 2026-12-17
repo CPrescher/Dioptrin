@@ -1,5 +1,5 @@
-use numpy::PyReadonlyArray2;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use numpy::{PyArray3, PyArrayMethods, PyReadonlyArray2};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use rayon::ThreadPoolBuilder;
@@ -146,7 +146,7 @@ pub fn mask_shape(integrator: &Integrator) -> Option<(usize, usize)> {
 }
 
 /// Raise ValueError when an image does not match the mask shape; core
-/// integration asserts on it. `label` names the image, e.g. "images[2]".
+/// integration asserts on it. `label` names the image, e.g. `"images[2]"`.
 pub fn check_mask_shape(
     mask: Option<(usize, usize)>,
     image: (usize, usize),
@@ -339,7 +339,7 @@ pub fn reject_single_path(obj: &Bound<'_, PyAny>, name: &str, expected: &str) ->
 
 /// Classified input for batch operations.
 ///
-/// Tries extraction in order: Vec<String> (paths), Vec<Array> (numpy),
+/// Tries extraction in order: `Vec<String>` (paths), `Vec<Array>` (numpy),
 /// then falls back to Python iterator.
 pub enum ClassifiedInput<'py> {
     Paths(Vec<String>),
@@ -430,21 +430,14 @@ fn check_batch_item(obj: &Bound<'_, PyAny>, index: usize) -> PyResult<()> {
     if obj.extract::<String>().is_ok() {
         return Ok(());
     }
-    if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
-        return check_array_item(&a, index);
+    macro_rules! try_check {
+        ($($ty:ty),+) => {
+            $(if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, $ty>>() {
+                return check_array_item(&a, index);
+            })+
+        };
     }
-    if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, f32>>() {
-        return check_array_item(&a, index);
-    }
-    if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, u16>>() {
-        return check_array_item(&a, index);
-    }
-    if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, u32>>() {
-        return check_array_item(&a, index);
-    }
-    if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
-        return check_array_item(&a, index);
-    }
+    try_check!(f64, f32, u16, u32, i32);
     Err(item_type_error(obj, index))
 }
 
@@ -471,7 +464,7 @@ pub fn extract_frame_from_pyany(obj: &Bound<'_, PyAny>, index: usize) -> PyResul
     if let Ok(path) = obj.extract::<String>() {
         return Ok(FrameOrPath::Path(path));
     }
-    // Try supported numeric numpy arrays
+    // Try supported numeric numpy arrays (`f64` avoids per-element conversion via `to_vec`)
     if let Ok(array) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
         let (dim1, dim2) = extract_item_dims(&array, index)?;
         let slice = array.as_slice().map_err(|err| {
@@ -484,19 +477,70 @@ pub fn extract_frame_from_pyany(obj: &Bound<'_, PyAny>, index: usize) -> PyResul
             dim2,
         }));
     }
-    if let Ok(array) = obj.extract::<PyReadonlyArray2<'_, f32>>() {
-        return extract_frame_from_array(&array, index);
+    macro_rules! try_extract {
+        ($($ty:ty),+) => {
+            $(if let Ok(array) = obj.extract::<PyReadonlyArray2<'_, $ty>>() {
+                return extract_frame_from_array(&array, index);
+            })+
+        };
     }
-    if let Ok(array) = obj.extract::<PyReadonlyArray2<'_, u16>>() {
-        return extract_frame_from_array(&array, index);
-    }
-    if let Ok(array) = obj.extract::<PyReadonlyArray2<'_, u32>>() {
-        return extract_frame_from_array(&array, index);
-    }
-    if let Ok(array) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
-        return extract_frame_from_array(&array, index);
-    }
+    try_extract!(f32, u16, u32, i32);
     Err(item_type_error(obj, index))
+}
+
+/// Allocates zero-initialized `(n_frames, n_az, n_rad)` float64 NumPy output
+/// array(s), invokes `fill` with contiguous mutable slices, and returns either
+/// `intensity` or `(intensity, errors)` as a Python object.
+pub(super) fn alloc_2d_stack_output(
+    py: Python<'_>,
+    n_frames: usize,
+    n_az: usize,
+    n_rad: usize,
+    errors: bool,
+    fill: impl FnOnce(&mut [f64], Option<&mut [f64]>) -> PyResult<()>,
+) -> PyResult<Py<PyAny>> {
+    let total_bytes = n_frames
+        .checked_mul(n_az)
+        .and_then(|n| n.checked_mul(n_rad))
+        .and_then(|n| n.checked_mul(size_of::<f64>()))
+        .ok_or_else(|| PyValueError::new_err("2D stack output size overflows usize"))?;
+    if n_frames > isize::MAX as usize
+        || n_az > isize::MAX as usize
+        || n_rad > isize::MAX as usize
+        || total_bytes > isize::MAX as usize
+    {
+        return Err(PyValueError::new_err(
+            "2D stack output size exceeds maximum allocatable array size",
+        ));
+    }
+    let intensity = PyArray3::<f64>::zeros(py, [n_frames, n_az, n_rad], false);
+    if errors {
+        let err_arr = PyArray3::<f64>::zeros(py, [n_frames, n_az, n_rad], false);
+        {
+            let mut i_rw = intensity.readwrite();
+            let mut e_rw = err_arr.readwrite();
+            let i_slice = i_rw.as_slice_mut().map_err(|e| {
+                PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
+            })?;
+            let e_slice = e_rw.as_slice_mut().map_err(|e| {
+                PyRuntimeError::new_err(format!("errors output not contiguous: {e}"))
+            })?;
+            fill(i_slice, Some(e_slice))?;
+        }
+        Ok((intensity.unbind(), err_arr.unbind())
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
+    } else {
+        {
+            let mut i_rw = intensity.readwrite();
+            let i_slice = i_rw.as_slice_mut().map_err(|e| {
+                PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
+            })?;
+            fill(i_slice, None)?;
+        }
+        Ok(intensity.unbind().into_any())
+    }
 }
 
 /// Result of extracting a frame from a Python object.

@@ -188,15 +188,7 @@ impl PyIntegrationResult {
     }
 
     pub(crate) fn from_1d(radial: Vec<f64>, intensity: Vec<f64>) -> Self {
-        Self {
-            radial: Some(radial),
-            azimuthal: None,
-            intensity,
-            errors: None,
-            azimuthal_std: None,
-            n_radial: None,
-            n_azimuthal: None,
-        }
+        Self::from_1d_opt_errors(radial, intensity, None)
     }
 
     pub(crate) fn from_1d_with_errors(
@@ -204,11 +196,19 @@ impl PyIntegrationResult {
         intensity: Vec<f64>,
         errors: Vec<f64>,
     ) -> Self {
+        Self::from_1d_opt_errors(radial, intensity, Some(errors))
+    }
+
+    pub(crate) fn from_1d_opt_errors(
+        radial: Vec<f64>,
+        intensity: Vec<f64>,
+        errors: Option<Vec<f64>>,
+    ) -> Self {
         Self {
             radial: Some(radial),
             azimuthal: None,
             intensity,
-            errors: Some(errors),
+            errors,
             azimuthal_std: None,
             n_radial: None,
             n_azimuthal: None,
@@ -225,14 +225,60 @@ impl PyIntegrationResult {
     }
 
     pub(crate) fn from_2d(intensity: Vec<f64>, n_radial: usize, n_azimuthal: usize) -> Self {
+        Self::from_2d_opt_errors(intensity, None, n_radial, n_azimuthal)
+    }
+
+    pub(crate) fn from_2d_with_errors(
+        intensity: Vec<f64>,
+        errors: Vec<f64>,
+        n_radial: usize,
+        n_azimuthal: usize,
+    ) -> Self {
+        Self::from_2d_opt_errors(intensity, Some(errors), n_radial, n_azimuthal)
+    }
+
+    pub(crate) fn from_2d_opt_errors(
+        intensity: Vec<f64>,
+        errors: Option<Vec<f64>>,
+        n_radial: usize,
+        n_azimuthal: usize,
+    ) -> Self {
         Self {
             radial: None,
             azimuthal: None,
             intensity,
-            errors: None,
+            errors,
             azimuthal_std: None,
             n_radial: Some(n_radial),
             n_azimuthal: Some(n_azimuthal),
+        }
+    }
+
+    /// Builds a 2D result from raw `(intensity, errors, optional (radial, azimuthal))`
+    /// output returned by native-pixel 2D paths, attaching `radial` only when
+    /// no explicit azimuthal-range axes were returned.
+    pub(crate) fn from_2d_pixels_output(
+        intensity: Vec<f64>,
+        errors: Option<Vec<f64>>,
+        axes: Option<(Vec<f64>, Vec<f64>)>,
+        n_radial: usize,
+        n_azimuthal: usize,
+        radial: Option<&[f64]>,
+    ) -> Self {
+        if let Some((rad, az)) = axes {
+            Self::from_azimuthal_range_2d(
+                crate::integration::AzimuthalRange2dResult {
+                    intensity,
+                    errors,
+                    radial: rad,
+                    azimuthal: az,
+                },
+                n_radial,
+                n_azimuthal,
+            )
+        } else {
+            Self::from_2d_opt_errors(intensity, errors, n_radial, n_azimuthal)
+                .with_radial(radial.map(ToOwned::to_owned))
         }
     }
 
@@ -262,35 +308,12 @@ impl PyIntegrationResult {
         n_radial: usize,
         n_azimuthal: usize,
     ) -> BatchEntry {
-        match result.and_then(|r| r) {
-            Ok(r) => BatchEntry {
-                filename,
-                result: Some(Self::from_azimuthal_range_2d(r, n_radial, n_azimuthal)),
-                error: None,
-            },
-            Err(e) => BatchEntry {
-                filename,
-                result: None,
-                error: Some(e),
-            },
-        }
-    }
-
-    pub(crate) fn from_2d_with_errors(
-        intensity: Vec<f64>,
-        errors: Vec<f64>,
-        n_radial: usize,
-        n_azimuthal: usize,
-    ) -> Self {
-        Self {
-            radial: None,
-            azimuthal: None,
-            intensity,
-            errors: Some(errors),
-            azimuthal_std: None,
-            n_radial: Some(n_radial),
-            n_azimuthal: Some(n_azimuthal),
-        }
+        BatchEntry::from_result(
+            filename,
+            result
+                .and_then(|r| r)
+                .map(|r| Self::from_azimuthal_range_2d(r, n_radial, n_azimuthal)),
+        )
     }
 }
 
@@ -528,13 +551,20 @@ fn recv<T: Send>(py: Python<'_>, rx: &Mutex<Receiver<T>>) -> Option<T> {
 }
 
 impl BatchEntry {
-    fn from_result(filename: String, result: Result<PyIntegrationResult, String>) -> Self {
+    pub(crate) fn ok(filename: String, result: PyIntegrationResult) -> Self {
+        Self {
+            filename,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub(crate) fn from_result(
+        filename: String,
+        result: Result<PyIntegrationResult, String>,
+    ) -> Self {
         match result {
-            Ok(result) => Self {
-                filename,
-                result: Some(result),
-                error: None,
-            },
+            Ok(result) => Self::ok(filename, result),
             Err(error) => Self {
                 filename,
                 result: None,

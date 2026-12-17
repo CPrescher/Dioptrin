@@ -1,31 +1,143 @@
 //! Python bindings for the calibration module.
 
+use std::sync::Arc;
+
 use numpy::PyReadonlyArray2;
 use pyo3::exceptions::{PyIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::calibration::{
-    AutoCalibrateImageOptions, AutoCalibrateOptions, AutoMethod, Calibrant, CalibrationError,
-    CalibrationOptions, CalibrationPoints, CalibrationResult, DistortionImageObservation,
-    DistortionImageOptions, DistortionImageResult, DistortionModel, DistortionObservation,
-    DistortionOptions, DistortionResult, GridSearchOptions, ImagePeakOptions, Loss, MassifOptions,
-    ParamMask, PolarizationRot3Options, PolarizationRot3Result, PolarizationRot3Source,
-    RansacOptions, RansacResult, RefineImageOptions, RefineImageResult, RingCenterOptions,
-    RingIdOptions, RingIdResult, auto_calibrate, auto_calibrate_image_with_mask,
-    calibrate_rot3_polarization, estimate_distortion, estimate_distortion_image,
-    estimate_distortion_image_multi, estimate_distortion_multi, estimate_ring_center,
-    extract_ring_peaks, find_peaks, find_peaks_image, identify_rings, ransac_ellipses, refine,
-    refine_image,
+    AutoCalibrateDiagnostics, AutoCalibrateImageOptions, AutoCalibrateOptions, AutoMethod,
+    Calibrant, CalibrationOptions, CalibrationPoints, CalibrationResult,
+    DistortionImageObservation, DistortionImageOptions, DistortionImageResult, DistortionModel,
+    DistortionObservation, DistortionOptions, DistortionResult, GridSearchOptions,
+    ImagePeakOptions, Loss, MassifOptions, ParamMask, PolarizationRot3Options,
+    PolarizationRot3Result, PolarizationRot3Source, RansacOptions, RansacResult,
+    RefineImageOptions, RefineImageResult, RingCenterOptions, RingIdOptions, RingIdResult,
+    auto_calibrate, auto_calibrate_image_with_mask, calibrate_rot3_polarization,
+    estimate_distortion, estimate_distortion_image, estimate_distortion_image_multi,
+    estimate_distortion_multi, estimate_ring_center, extract_ring_peaks, find_peaks,
+    find_peaks_image, identify_rings, ransac_ellipses, refine, refine_image,
 };
+use crate::detector::Detector;
 use crate::geometry::Geometry;
 use crate::poni::Poni;
 
 use super::integrator::PyIntegrator;
 use super::utils::poni_from_dict;
 
-fn calibration_err_to_py(err: CalibrationError) -> PyErr {
+fn to_value_err(err: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+fn poni_to_py_dict<'py>(py: Python<'py>, p: &Poni) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("pixel1", p.pixel1)?;
+    d.set_item("pixel2", p.pixel2)?;
+    d.set_item("distance", p.distance)?;
+    d.set_item("poni1", p.poni1)?;
+    d.set_item("poni2", p.poni2)?;
+    d.set_item("rot1", p.rot1)?;
+    d.set_item("rot2", p.rot2)?;
+    d.set_item("rot3", p.rot3)?;
+    d.set_item("wavelength", p.wavelength)?;
+    Ok(d)
+}
+
+/// Extracts a `Poni` from either a `dioptrin.Integrator` or a PONI dict.
+fn extract_poni(obj: &Bound<'_, PyAny>, param_name: &str) -> PyResult<Poni> {
+    if let Ok(integ) = obj.extract::<PyRef<PyIntegrator>>() {
+        Ok(integ.inner().geometry().poni.clone())
+    } else if let Ok(dict) = obj.cast::<PyDict>() {
+        poni_from_dict(dict)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "{param_name} must be a dioptrin.Integrator or a PONI dict"
+        )))
+    }
+}
+
+/// Extracts `(Poni, Option<Arc<Detector>>)` from a `dioptrin.Integrator` (checking
+/// that its geometry shape matches `shape`) or a PONI dict.
+fn extract_poni_and_detector(
+    obj: &Bound<'_, PyAny>,
+    (dim1, dim2): (usize, usize),
+    param_name: &str,
+) -> PyResult<(Poni, Option<Arc<Detector>>)> {
+    if let Ok(integ) = obj.extract::<PyRef<PyIntegrator>>() {
+        let geom = integ.inner().geometry();
+        if geom.dim1() != dim1 || geom.dim2() != dim2 {
+            return Err(PyValueError::new_err(format!(
+                "image shape ({dim1}, {dim2}) does not match Integrator shape ({}, {})",
+                geom.dim1(),
+                geom.dim2()
+            )));
+        }
+        Ok((geom.poni.clone(), geom.detector().cloned()))
+    } else {
+        Ok((extract_poni(obj, param_name)?, None))
+    }
+}
+
+/// Materializes a 2D NumPy array in row-major (C) order along with its shape
+/// from a single view snapshot so shape and data stay consistent even if
+/// earlier or later Python callbacks mutate arrays.
+///
+/// Checking `is_standard_layout()` avoids reading Fortran-contiguous arrays
+/// transposed (since `as_slice()` also succeeds on Fortran-contiguous layouts).
+fn array2_to_row_major<T: Copy + numpy::Element>(
+    arr: &PyReadonlyArray2<'_, T>,
+) -> (Vec<T>, usize, usize) {
+    let view = arr.as_array();
+    let shape = view.shape();
+    let (dim1, dim2) = (shape[0], shape[1]);
+    let buf = if view.is_standard_layout() {
+        arr.as_slice()
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|_| view.iter().copied().collect())
+    } else {
+        view.iter().copied().collect()
+    };
+    (buf, dim1, dim2)
+}
+
+/// Validates and materializes an optional 2D boolean mask in row-major order.
+fn extract_optional_mask(
+    mask: Option<PyReadonlyArray2<'_, bool>>,
+    (dim1, dim2): (usize, usize),
+) -> PyResult<Option<Vec<bool>>> {
+    let Some(m) = mask else {
+        return Ok(None);
+    };
+    let (m_dim1, m_dim2) = {
+        let view = m.as_array();
+        let shape = view.shape();
+        (shape[0], shape[1])
+    };
+    if (m_dim1, m_dim2) != (dim1, dim2) {
+        return Err(PyValueError::new_err(format!(
+            "mask shape ({m_dim1}, {m_dim2}) does not match image shape ({dim1}, {dim2})"
+        )));
+    }
+    Ok(Some(array2_to_row_major(&m).0))
+}
+
+/// Borrows a C-contiguous 2D `float64` NumPy array as a slice and its shape.
+fn extract_c_contiguous_f64<'a>(
+    image: &'a PyReadonlyArray2<'_, f64>,
+) -> PyResult<(&'a [f64], usize, usize)> {
+    let view = image.as_array();
+    if !view.is_standard_layout() {
+        return Err(PyValueError::new_err(
+            "image must be C-contiguous (row-major) float64",
+        ));
+    }
+    let shape = view.shape();
+    let slice = image
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("image must be contiguous: {}", e)))?;
+    Ok((slice, shape[0], shape[1]))
 }
 
 // ---------- Calibrant ----------
@@ -40,7 +152,7 @@ impl PyCalibrant {
     /// Load a built-in calibrant by name (e.g. `"CeO2"`, `"LaB6"`, `"Si"`).
     #[staticmethod]
     fn builtin(name: &str) -> PyResult<Self> {
-        let cal = Calibrant::builtin(name).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let cal = Calibrant::builtin(name).map_err(to_value_err)?;
         Ok(Self { inner: cal })
     }
 
@@ -257,18 +369,7 @@ impl PyCalibrationResult {
     }
     #[getter]
     fn poni<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let p = &self.result.poni;
-        d.set_item("pixel1", p.pixel1)?;
-        d.set_item("pixel2", p.pixel2)?;
-        d.set_item("distance", p.distance)?;
-        d.set_item("poni1", p.poni1)?;
-        d.set_item("poni2", p.poni2)?;
-        d.set_item("rot1", p.rot1)?;
-        d.set_item("rot2", p.rot2)?;
-        d.set_item("rot3", p.rot3)?;
-        d.set_item("wavelength", p.wavelength)?;
-        Ok(d)
+        poni_to_py_dict(py, &self.result.poni)
     }
 
     fn __repr__(&self) -> String {
@@ -313,17 +414,7 @@ pub fn refine_py(
     max_iter: usize,
     tol: f64,
 ) -> PyResult<PyCalibrationResult> {
-    // Build a starting Poni from either an Integrator (.inner().geometry.poni)
-    // or a dict.
-    let start_poni: Poni = if let Ok(integrator) = start.extract::<PyRef<PyIntegrator>>() {
-        integrator.inner().geometry().poni.clone()
-    } else if let Ok(dict) = start.cast::<PyDict>() {
-        poni_from_dict(dict)?
-    } else {
-        return Err(PyValueError::new_err(
-            "start must be a dioptrin.Integrator or a PONI dict",
-        ));
-    };
+    let start_poni = extract_poni(start, "start")?;
 
     // Detector dimensions are not strictly needed by `refine`, but we keep
     // them for diagnostics if available from the integrator. Use 0,0 if not.
@@ -338,8 +429,8 @@ pub fn refine_py(
         tol,
     };
 
-    let result = refine(&geometry, &points.inner, &calibrant.inner, &options)
-        .map_err(calibration_err_to_py)?;
+    let result =
+        refine(&geometry, &points.inner, &calibrant.inner, &options).map_err(to_value_err)?;
     Ok(PyCalibrationResult { result })
 }
 
@@ -372,18 +463,7 @@ pub fn find_peaks_massif_py(
     max_peaks: usize,
     dedup_dist: f64,
 ) -> PyResult<Vec<(f64, f64)>> {
-    let view = image.as_array();
-    if !view.is_standard_layout() {
-        return Err(PyValueError::new_err(
-            "image must be C-contiguous (row-major) float64",
-        ));
-    }
-    let shape = view.shape();
-    let dim1 = shape[0];
-    let dim2 = shape[1];
-    let slice = image
-        .as_slice()
-        .map_err(|e| PyValueError::new_err(format!("image must be contiguous: {}", e)))?;
+    let (slice, dim1, dim2) = extract_c_contiguous_f64(&image)?;
     let opts = MassifOptions {
         valley_size,
         max_peaks,
@@ -612,18 +692,7 @@ pub fn find_peaks_image_py(
     threshold_factor: f64,
     max_peaks: usize,
 ) -> PyResult<Vec<(f64, f64)>> {
-    let view = image.as_array();
-    if !view.is_standard_layout() {
-        return Err(PyValueError::new_err(
-            "image must be C-contiguous (row-major) float64",
-        ));
-    }
-    let shape = view.shape();
-    let dim1 = shape[0];
-    let dim2 = shape[1];
-    let slice = image
-        .as_slice()
-        .map_err(|e| PyValueError::new_err(format!("image must be contiguous: {}", e)))?;
+    let (slice, dim1, dim2) = extract_c_contiguous_f64(&image)?;
     let opts = ImagePeakOptions {
         valley_size,
         threshold_factor,
@@ -642,6 +711,19 @@ pub struct PyAutoCalibrateResult {
     bootstrap_distance: f64,
     bootstrap_ring_center_d1: f64,
     bootstrap_ring_center_d2: f64,
+}
+
+impl PyAutoCalibrateResult {
+    fn from_core(refined: CalibrationResult, diag: AutoCalibrateDiagnostics) -> Self {
+        Self {
+            refined,
+            n_detected_ellipses: diag.n_detected_ellipses,
+            n_identified_ellipses: diag.n_identified_ellipses,
+            bootstrap_distance: diag.bootstrap_distance,
+            bootstrap_ring_center_d1: diag.bootstrap_ring_center_d1,
+            bootstrap_ring_center_d2: diag.bootstrap_ring_center_d2,
+        }
+    }
 }
 
 #[pymethods]
@@ -684,18 +766,7 @@ impl PyAutoCalibrateResult {
     }
     #[getter]
     fn poni<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let p = &self.refined.poni;
-        d.set_item("pixel1", p.pixel1)?;
-        d.set_item("pixel2", p.pixel2)?;
-        d.set_item("distance", p.distance)?;
-        d.set_item("poni1", p.poni1)?;
-        d.set_item("poni2", p.poni2)?;
-        d.set_item("rot1", p.rot1)?;
-        d.set_item("rot2", p.rot2)?;
-        d.set_item("rot3", p.rot3)?;
-        d.set_item("wavelength", p.wavelength)?;
-        Ok(d)
+        poni_to_py_dict(py, &self.refined.poni)
     }
     fn __repr__(&self) -> String {
         format!(
@@ -829,16 +900,9 @@ pub fn auto_calibrate_py(
 
     let (refined, diag) =
         auto_calibrate(&peaks, &calibrant.inner, wavelength, pixel1, pixel2, &opts)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(to_value_err)?;
 
-    Ok(PyAutoCalibrateResult {
-        refined,
-        n_detected_ellipses: diag.n_detected_ellipses,
-        n_identified_ellipses: diag.n_identified_ellipses,
-        bootstrap_distance: diag.bootstrap_distance,
-        bootstrap_ring_center_d1: diag.bootstrap_ring_center_d1,
-        bootstrap_ring_center_d2: diag.bootstrap_ring_center_d2,
-    })
+    Ok(PyAutoCalibrateResult::from_core(refined, diag))
 }
 
 /// End-to-end automatic calibration directly from a 2D diffraction image with
@@ -913,10 +977,6 @@ pub fn auto_calibrate_image_py(
     search_half_width_px: Option<usize>,
     polarization_factor: Option<f64>,
 ) -> PyResult<PyAutoCalibrateResult> {
-    let view = image.as_array();
-    let shape = view.shape();
-    let dim1 = shape[0];
-    let dim2 = shape[1];
     let pixel2 = pixel2.unwrap_or(pixel1);
 
     let refine_mask = match fix {
@@ -941,38 +1001,8 @@ pub fn auto_calibrate_image_py(
         tol,
     };
 
-    // Always materialize in row-major (C) order before detaching from the GIL.
-    // Note: rust-numpy's `as_slice()` succeeds for Fortran-contiguous arrays too,
-    // so checking `is_standard_layout()` avoids reading F-ordered arrays transposed.
-    let img_buf: Vec<f64> = if view.is_standard_layout() {
-        image
-            .as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|_| view.iter().copied().collect())
-    } else {
-        view.iter().copied().collect()
-    };
-
-    let mask_buf: Option<Vec<bool>> = match mask {
-        Some(m) => {
-            let m_view = m.as_array();
-            let m_shape = m_view.shape();
-            if m_shape != shape {
-                return Err(PyValueError::new_err(format!(
-                    "mask shape ({}, {}) does not match image shape ({}, {})",
-                    m_shape[0], m_shape[1], dim1, dim2
-                )));
-            }
-            Some(if m_view.is_standard_layout() {
-                m.as_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|_| m_view.iter().copied().collect())
-            } else {
-                m_view.iter().copied().collect()
-            })
-        }
-        None => None,
-    };
+    let (img_buf, dim1, dim2) = array2_to_row_major(&image);
+    let mask_buf = extract_optional_mask(mask, (dim1, dim2))?;
 
     let cal = calibrant.inner.clone();
     let (refined, diag) = py
@@ -989,16 +1019,9 @@ pub fn auto_calibrate_image_py(
                 &opts,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
-    Ok(PyAutoCalibrateResult {
-        refined,
-        n_detected_ellipses: diag.n_detected_ellipses,
-        n_identified_ellipses: diag.n_identified_ellipses,
-        bootstrap_distance: diag.bootstrap_distance,
-        bootstrap_ring_center_d1: diag.bootstrap_ring_center_d1,
-        bootstrap_ring_center_d2: diag.bootstrap_ring_center_d2,
-    })
+    Ok(PyAutoCalibrateResult::from_core(refined, diag))
 }
 
 // ---------- ring-center estimation ----------
@@ -1149,57 +1172,9 @@ pub fn calibrate_rot3_polarization_py(
     min_total_samples: usize,
     source: &str,
 ) -> PyResult<PyPolarizationRot3Result> {
-    let view = image.as_array();
-    let shape = view.shape();
-    let dim1 = shape[0];
-    let dim2 = shape[1];
-
-    let (poni_val, detector) = if let Ok(integ) = poni.extract::<PyRef<PyIntegrator>>() {
-        let geom = integ.inner().geometry();
-        if geom.dim1() != dim1 || geom.dim2() != dim2 {
-            return Err(PyValueError::new_err(format!(
-                "image shape ({dim1}, {dim2}) does not match Integrator shape ({}, {})",
-                geom.dim1(),
-                geom.dim2()
-            )));
-        }
-        (geom.poni.clone(), geom.detector().cloned())
-    } else if let Ok(dict) = poni.cast::<PyDict>() {
-        (poni_from_dict(dict)?, None)
-    } else {
-        return Err(PyValueError::new_err(
-            "poni must be a dioptrin.Integrator or a PONI dict",
-        ));
-    };
-    let img_buf: Vec<f64> = if view.is_standard_layout() {
-        image
-            .as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|_| view.iter().copied().collect())
-    } else {
-        view.iter().copied().collect()
-    };
-
-    let mask_buf: Option<Vec<bool>> = match mask {
-        Some(m) => {
-            let m_view = m.as_array();
-            let m_shape = m_view.shape();
-            if m_shape != shape {
-                return Err(PyValueError::new_err(format!(
-                    "mask shape ({}, {}) does not match image shape ({}, {})",
-                    m_shape[0], m_shape[1], dim1, dim2
-                )));
-            }
-            Some(if m_view.is_standard_layout() {
-                m.as_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|_| m_view.iter().copied().collect())
-            } else {
-                m_view.iter().copied().collect()
-            })
-        }
-        None => None,
-    };
+    let (img_buf, dim1, dim2) = array2_to_row_major(&image);
+    let (poni_val, detector) = extract_poni_and_detector(poni, (dim1, dim2), "poni")?;
+    let mask_buf = extract_optional_mask(mask, (dim1, dim2))?;
 
     let source_enum = match source.to_ascii_lowercase().as_str() {
         "auto" => PolarizationRot3Source::Auto,
@@ -1235,7 +1210,7 @@ pub fn calibrate_rot3_polarization_py(
                 &opts,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyPolarizationRot3Result { inner: res })
 }
@@ -1292,18 +1267,7 @@ impl PyRefineImageResult {
     }
     #[getter]
     fn poni<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let p = &self.inner.calibration.poni;
-        d.set_item("pixel1", p.pixel1)?;
-        d.set_item("pixel2", p.pixel2)?;
-        d.set_item("distance", p.distance)?;
-        d.set_item("poni1", p.poni1)?;
-        d.set_item("poni2", p.poni2)?;
-        d.set_item("rot1", p.rot1)?;
-        d.set_item("rot2", p.rot2)?;
-        d.set_item("rot3", p.rot3)?;
-        d.set_item("wavelength", p.wavelength)?;
-        Ok(d)
+        poni_to_py_dict(py, &self.inner.calibration.poni)
     }
     fn __repr__(&self) -> String {
         format!(
@@ -1344,58 +1308,9 @@ pub fn extract_ring_peaks_py(
     intensity_limit: Option<f64>,
     search_half_width_px: Option<usize>,
 ) -> PyResult<PyCalibrationPoints> {
-    let view = image.as_array();
-    let shape = view.shape();
-    let dim1 = shape[0];
-    let dim2 = shape[1];
-
-    let (poni_val, detector) = if let Ok(integ) = poni.extract::<PyRef<PyIntegrator>>() {
-        let geom = integ.inner().geometry();
-        if geom.dim1() != dim1 || geom.dim2() != dim2 {
-            return Err(PyValueError::new_err(format!(
-                "image shape ({dim1}, {dim2}) does not match Integrator shape ({}, {})",
-                geom.dim1(),
-                geom.dim2()
-            )));
-        }
-        (geom.poni.clone(), geom.detector().cloned())
-    } else if let Ok(dict) = poni.cast::<PyDict>() {
-        (poni_from_dict(dict)?, None)
-    } else {
-        return Err(PyValueError::new_err(
-            "poni must be a dioptrin.Integrator or a PONI dict",
-        ));
-    };
-
-    let img_buf: Vec<f64> = if view.is_standard_layout() {
-        image
-            .as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|_| view.iter().copied().collect())
-    } else {
-        view.iter().copied().collect()
-    };
-
-    let mask_buf: Option<Vec<bool>> = match mask {
-        Some(m) => {
-            let m_view = m.as_array();
-            let m_shape = m_view.shape();
-            if m_shape != shape {
-                return Err(PyValueError::new_err(format!(
-                    "mask shape ({}, {}) does not match image shape ({}, {})",
-                    m_shape[0], m_shape[1], dim1, dim2
-                )));
-            }
-            Some(if m_view.is_standard_layout() {
-                m.as_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|_| m_view.iter().copied().collect())
-            } else {
-                m_view.iter().copied().collect()
-            })
-        }
-        None => None,
-    };
+    let (img_buf, dim1, dim2) = array2_to_row_major(&image);
+    let (poni_val, detector) = extract_poni_and_detector(poni, (dim1, dim2), "poni")?;
+    let mask_buf = extract_optional_mask(mask, (dim1, dim2))?;
 
     let opts = RefineImageOptions {
         max_ring_index,
@@ -1419,7 +1334,7 @@ pub fn extract_ring_peaks_py(
                 &opts,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyCalibrationPoints { inner: pts })
 }
@@ -1463,63 +1378,14 @@ pub fn refine_image_py(
     max_iter: usize,
     tol: f64,
 ) -> PyResult<PyRefineImageResult> {
-    let view = image.as_array();
-    let shape = view.shape();
-    let dim1 = shape[0];
-    let dim2 = shape[1];
-
-    let (poni_val, detector) = if let Ok(integ) = start.extract::<PyRef<PyIntegrator>>() {
-        let geom = integ.inner().geometry();
-        if geom.dim1() != dim1 || geom.dim2() != dim2 {
-            return Err(PyValueError::new_err(format!(
-                "image shape ({dim1}, {dim2}) does not match Integrator shape ({}, {})",
-                geom.dim1(),
-                geom.dim2()
-            )));
-        }
-        (geom.poni.clone(), geom.detector().cloned())
-    } else if let Ok(dict) = start.cast::<PyDict>() {
-        (poni_from_dict(dict)?, None)
-    } else {
-        return Err(PyValueError::new_err(
-            "start must be a dioptrin.Integrator or a PONI dict",
-        ));
-    };
-
     let refine_mask = match fix {
         Some(list) => parse_mask(Some(list))?,
         None => RefineImageOptions::default().refine_mask,
     };
 
-    let img_buf: Vec<f64> = if view.is_standard_layout() {
-        image
-            .as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|_| view.iter().copied().collect())
-    } else {
-        view.iter().copied().collect()
-    };
-
-    let mask_buf: Option<Vec<bool>> = match mask {
-        Some(m) => {
-            let m_view = m.as_array();
-            let m_shape = m_view.shape();
-            if m_shape != shape {
-                return Err(PyValueError::new_err(format!(
-                    "mask shape ({}, {}) does not match image shape ({}, {})",
-                    m_shape[0], m_shape[1], dim1, dim2
-                )));
-            }
-            Some(if m_view.is_standard_layout() {
-                m.as_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|_| m_view.iter().copied().collect())
-            } else {
-                m_view.iter().copied().collect()
-            })
-        }
-        None => None,
-    };
+    let (img_buf, dim1, dim2) = array2_to_row_major(&image);
+    let (poni_val, detector) = extract_poni_and_detector(start, (dim1, dim2), "start")?;
+    let mask_buf = extract_optional_mask(mask, (dim1, dim2))?;
 
     let opts = RefineImageOptions {
         refine_mask,
@@ -1547,7 +1413,7 @@ pub fn refine_image_py(
                 &opts,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyRefineImageResult { inner: res })
 }
@@ -1761,6 +1627,54 @@ fn parse_distortion_mask(fix: Option<&Bound<'_, PyList>>) -> PyResult<ParamMask>
     Ok(mask)
 }
 
+struct DistortionArgs<'a, 'py> {
+    model: &'a str,
+    max_order: usize,
+    grid_nx: usize,
+    grid_ny: usize,
+    smoothness: Option<f64>,
+    max_degree: usize,
+    module_height: Option<usize>,
+    module_width: Option<usize>,
+    gap_height: usize,
+    gap_width: usize,
+    fit_z: bool,
+    fit_rotation: bool,
+    regularization: f64,
+    huber_c_px: f64,
+    refine_poni: bool,
+    fix: Option<&'a Bound<'py, PyList>>,
+    cv_folds: usize,
+}
+
+impl DistortionArgs<'_, '_> {
+    fn into_options(self) -> PyResult<DistortionOptions> {
+        let model = parse_distortion_model(
+            self.model,
+            self.max_order,
+            self.grid_nx,
+            self.grid_ny,
+            self.smoothness,
+            self.max_degree,
+            self.module_height,
+            self.module_width,
+            self.gap_height,
+            self.gap_width,
+            self.fit_z,
+            self.fit_rotation,
+            self.regularization,
+        )?;
+        let refine_mask = parse_distortion_mask(self.fix)?;
+        Ok(DistortionOptions {
+            model,
+            huber_c_px: self.huber_c_px,
+            refine_poni: self.refine_poni,
+            refine_mask,
+            cv_folds: self.cv_folds,
+        })
+    }
+}
+
 /// Estimate spatial detector distortion from calibration control points and a
 /// converged PONI.
 #[pyfunction]
@@ -1814,17 +1728,8 @@ pub fn estimate_distortion_py(
     cv_folds: usize,
 ) -> PyResult<PyDistortionResult> {
     let (dim1, dim2) = shape;
-    let poni_val: Poni = if let Ok(integ) = poni.extract::<PyRef<PyIntegrator>>() {
-        integ.inner().geometry().poni.clone()
-    } else if let Ok(dict) = poni.cast::<PyDict>() {
-        poni_from_dict(dict)?
-    } else {
-        return Err(PyValueError::new_err(
-            "poni must be a dioptrin.Integrator or a PONI dict",
-        ));
-    };
-
-    let model_enum = parse_distortion_model(
+    let poni_val = extract_poni(poni, "poni")?;
+    let opts = DistortionArgs {
         model,
         max_order,
         grid_nx,
@@ -1838,41 +1743,23 @@ pub fn estimate_distortion_py(
         fit_z,
         fit_rotation,
         regularization,
-    )?;
-    let refine_mask = parse_distortion_mask(fix)?;
-
-    let opts = DistortionOptions {
-        model: model_enum,
         huber_c_px,
         refine_poni,
-        refine_mask,
+        fix,
         cv_folds,
-    };
+    }
+    .into_options()?;
     let pts = points.inner.clone();
     let cal = calibrant.inner.clone();
     let res = py
         .detach(|| estimate_distortion(&pts, dim1, dim2, &poni_val, &cal, &opts))
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyDistortionResult {
         inner: res,
         dim1,
         dim2,
     })
-}
-
-fn poni_to_py_dict<'py>(py: Python<'py>, p: &Poni) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("pixel1", p.pixel1)?;
-    d.set_item("pixel2", p.pixel2)?;
-    d.set_item("distance", p.distance)?;
-    d.set_item("poni1", p.poni1)?;
-    d.set_item("poni2", p.poni2)?;
-    d.set_item("rot1", p.rot1)?;
-    d.set_item("rot2", p.rot2)?;
-    d.set_item("rot3", p.rot3)?;
-    d.set_item("wavelength", p.wavelength)?;
-    Ok(d)
 }
 
 /// Jointly estimate a shared spatial detector distortion field from multiple
@@ -1937,21 +1824,12 @@ pub fn estimate_distortion_multi_py(
             ));
         }
         let pts_ref: PyRef<PyCalibrationPoints> = tuple.get_item(0)?.extract()?;
-        let poni_any = tuple.get_item(1)?;
-        let poni_val: Poni = if let Ok(integ) = poni_any.extract::<PyRef<PyIntegrator>>() {
-            integ.inner().geometry().poni.clone()
-        } else if let Ok(dict) = poni_any.cast::<PyDict>() {
-            poni_from_dict(dict)?
-        } else {
-            return Err(PyValueError::new_err(
-                "poni must be a dioptrin.Integrator or a PONI dict",
-            ));
-        };
+        let poni_val = extract_poni(&tuple.get_item(1)?, "poni")?;
         let cal_ref: PyRef<PyCalibrant> = tuple.get_item(2)?.extract()?;
         owned.push((pts_ref.inner.clone(), poni_val, cal_ref.inner.clone()));
     }
 
-    let model_enum = parse_distortion_model(
+    let opts = DistortionArgs {
         model,
         max_order,
         grid_nx,
@@ -1965,15 +1843,12 @@ pub fn estimate_distortion_multi_py(
         fit_z,
         fit_rotation,
         regularization,
-    )?;
-    let refine_mask = parse_distortion_mask(fix)?;
-    let opts = DistortionOptions {
-        model: model_enum,
         huber_c_px,
         refine_poni,
-        refine_mask,
+        fix,
         cv_folds,
-    };
+    }
+    .into_options()?;
     let res = py
         .detach(|| {
             let refs: Vec<DistortionObservation<'_>> = owned
@@ -1986,7 +1861,7 @@ pub fn estimate_distortion_multi_py(
                 .collect();
             estimate_distortion_multi(&refs, dim1, dim2, &opts)
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyDistortionResult {
         inner: res,
@@ -2110,50 +1985,10 @@ pub fn estimate_distortion_image_py(
     intensity_limit: Option<f64>,
     search_half_width_px: Option<usize>,
 ) -> PyResult<PyDistortionImageResult> {
-    let view = image.as_array();
-    let shape = view.shape();
-    let (dim1, dim2) = (shape[0], shape[1]);
-
-    let poni_val: Poni = if let Ok(integ) = poni.extract::<PyRef<PyIntegrator>>() {
-        integ.inner().geometry().poni.clone()
-    } else if let Ok(dict) = poni.cast::<PyDict>() {
-        poni_from_dict(dict)?
-    } else {
-        return Err(PyValueError::new_err(
-            "poni must be a dioptrin.Integrator or a PONI dict",
-        ));
-    };
-
-    let img_buf: Vec<f64> = if view.is_standard_layout() {
-        image
-            .as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_else(|_| view.iter().copied().collect())
-    } else {
-        view.iter().copied().collect()
-    };
-    let mask_buf: Option<Vec<bool>> = match mask {
-        Some(m) => {
-            let mv = m.as_array();
-            if mv.shape() != shape {
-                return Err(PyValueError::new_err(format!(
-                    "mask shape ({}, {}) does not match image shape ({dim1}, {dim2})",
-                    mv.shape()[0],
-                    mv.shape()[1]
-                )));
-            }
-            Some(if mv.is_standard_layout() {
-                m.as_slice()
-                    .map(|s| s.to_vec())
-                    .unwrap_or_else(|_| mv.iter().copied().collect())
-            } else {
-                mv.iter().copied().collect()
-            })
-        }
-        None => None,
-    };
-
-    let model_enum = parse_distortion_model(
+    let (img_buf, dim1, dim2) = array2_to_row_major(&image);
+    let poni_val = extract_poni(poni, "poni")?;
+    let mask_buf = extract_optional_mask(mask, (dim1, dim2))?;
+    let distortion = DistortionArgs {
         model,
         max_order,
         grid_nx,
@@ -2167,16 +2002,14 @@ pub fn estimate_distortion_image_py(
         fit_z,
         fit_rotation,
         regularization,
-    )?;
-    let refine_mask = parse_distortion_mask(fix)?;
+        huber_c_px,
+        refine_poni,
+        fix,
+        cv_folds,
+    }
+    .into_options()?;
     let opts = DistortionImageOptions {
-        distortion: DistortionOptions {
-            model: model_enum,
-            huber_c_px,
-            refine_poni,
-            refine_mask,
-            cv_folds,
-        },
+        distortion,
         n_passes,
         max_ring_index,
         max_rings,
@@ -2197,7 +2030,7 @@ pub fn estimate_distortion_image_py(
                 &opts,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyDistortionImageResult {
         inner: res,
@@ -2288,53 +2121,17 @@ pub fn estimate_distortion_image_multi_py(
             ));
         }
         let img_ro: PyReadonlyArray2<'_, f64> = tuple.get_item(0)?.extract()?;
-        let view = img_ro.as_array();
-        let shape = view.shape();
-        let (d1, d2) = (shape[0], shape[1]);
-        let img_buf: Vec<f64> = if view.is_standard_layout() {
-            img_ro
-                .as_slice()
-                .map(|s| s.to_vec())
-                .unwrap_or_else(|_| view.iter().copied().collect())
-        } else {
-            view.iter().copied().collect()
-        };
-        let poni_any = tuple.get_item(1)?;
-        let poni_val: Poni = if let Ok(integ) = poni_any.extract::<PyRef<PyIntegrator>>() {
-            integ.inner().geometry().poni.clone()
-        } else if let Ok(dict) = poni_any.cast::<PyDict>() {
-            poni_from_dict(dict)?
-        } else {
-            return Err(PyValueError::new_err(
-                "poni must be a dioptrin.Integrator or a PONI dict",
-            ));
-        };
+        let (img_buf, d1, d2) = array2_to_row_major(&img_ro);
+        let poni_val = extract_poni(&tuple.get_item(1)?, "poni")?;
         let cal_ref: PyRef<PyCalibrant> = tuple.get_item(2)?.extract()?;
-        let mask_buf: Option<Vec<bool>> = if tuple.len() == 4 {
-            let m_item = tuple.get_item(3)?;
-            if m_item.is_none() {
-                None
-            } else {
-                let m_ro: PyReadonlyArray2<'_, bool> = m_item.extract()?;
-                let mv = m_ro.as_array();
-                if mv.shape() != shape {
-                    return Err(PyValueError::new_err(format!(
-                        "mask shape ({}, {}) does not match image shape ({d1}, {d2})",
-                        mv.shape()[0],
-                        mv.shape()[1]
-                    )));
-                }
-                Some(if mv.is_standard_layout() {
-                    m_ro.as_slice()
-                        .map(|s| s.to_vec())
-                        .unwrap_or_else(|_| mv.iter().copied().collect())
-                } else {
-                    mv.iter().copied().collect()
-                })
-            }
+        let mask_opt = if tuple.len() == 4 {
+            tuple
+                .get_item(3)?
+                .extract::<Option<PyReadonlyArray2<'_, bool>>>()?
         } else {
             None
         };
+        let mask_buf = extract_optional_mask(mask_opt, (d1, d2))?;
         owned.push(OwnedImageObs {
             image: img_buf,
             dim1: d1,
@@ -2345,7 +2142,7 @@ pub fn estimate_distortion_image_multi_py(
         });
     }
     let (dim1, dim2) = (owned[0].dim1, owned[0].dim2);
-    let model_enum = parse_distortion_model(
+    let distortion = DistortionArgs {
         model,
         max_order,
         grid_nx,
@@ -2359,16 +2156,14 @@ pub fn estimate_distortion_image_multi_py(
         fit_z,
         fit_rotation,
         regularization,
-    )?;
-    let refine_mask = parse_distortion_mask(fix)?;
+        huber_c_px,
+        refine_poni,
+        fix,
+        cv_folds,
+    }
+    .into_options()?;
     let opts = DistortionImageOptions {
-        distortion: DistortionOptions {
-            model: model_enum,
-            huber_c_px,
-            refine_poni,
-            refine_mask,
-            cv_folds,
-        },
+        distortion,
         n_passes,
         max_ring_index,
         max_rings,
@@ -2391,7 +2186,7 @@ pub fn estimate_distortion_image_multi_py(
                 .collect();
             estimate_distortion_image_multi(&refs, &opts)
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_value_err)?;
 
     Ok(PyDistortionImageResult {
         inner: res,
