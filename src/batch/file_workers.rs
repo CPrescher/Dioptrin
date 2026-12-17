@@ -181,9 +181,14 @@ struct Job {
     keep_alive: Arc<FileWorkers>,
 }
 
-pub(crate) struct FileWorkers {
+struct PoolChannels {
     senders: Vec<Sender<Job>>,
     handles: Vec<thread::JoinHandle<()>>,
+}
+
+pub(crate) struct FileWorkers {
+    inner: Mutex<PoolChannels>,
+    num_workers: usize,
     pub(crate) num_threads: usize,
 }
 
@@ -215,15 +220,16 @@ impl FileWorkers {
             senders.push(tx);
             handles.push(handle);
         }
+        let num_workers = senders.len();
         Ok(Arc::new(Self {
-            senders,
-            handles,
+            inner: Mutex::new(PoolChannels { senders, handles }),
+            num_workers,
             num_threads: threads,
         }))
     }
 
     pub(crate) fn workers(&self) -> usize {
-        self.senders.len()
+        self.num_workers
     }
 
     pub(super) fn submit(
@@ -235,25 +241,56 @@ impl FileWorkers {
         // pool alive until its admitted work finishes, without retaining images
         // or the integrator after the job completes.
         let keep_alive = Arc::clone(self);
-        self.senders[worker]
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.senders[worker]
             .send(Job {
                 run: Box::new(job),
                 keep_alive,
             })
             .expect("file worker stopped unexpectedly");
     }
-}
 
-impl Drop for FileWorkers {
-    fn drop(&mut self) {
-        self.senders.clear();
-        for handle in self.handles.drain(..) {
+    /// Close worker channels and join all worker OS threads before returning.
+    pub(super) fn shutdown(&self) {
+        let (senders, handles) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                std::mem::take(&mut guard.senders),
+                std::mem::take(&mut guard.handles),
+            )
+        };
+        drop(senders);
+        let current = thread::current().id();
+        for handle in handles {
             // The final reference may belong to a completed streaming job.
-            if handle.thread().id() != thread::current().id() {
+            if handle.thread().id() != current {
                 let _ = handle.join();
             }
         }
     }
+}
+
+impl Drop for FileWorkers {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub(super) fn run_tiff<T: IntegrationTask>(
+    task: &T,
+    integrator: &Integrator,
+    frame: &mut TiffFrame,
+    path: &str,
+) -> Result<T::Output, String> {
+    frame.reload(path).map_err(|e| e.to_string())?;
+    integrator.check_frame_shape(frame.dim1, frame.dim2)?;
+    Ok(task.execute_tiff(integrator, frame))
 }
 
 fn execute<T: IntegrationTask>(
@@ -262,12 +299,8 @@ fn execute<T: IntegrationTask>(
     frame: &mut TiffFrame,
     path: &str,
 ) -> Result<T::Output, String> {
-    catch_unwind(AssertUnwindSafe(|| {
-        frame.reload(path).map_err(|e| e.to_string())?;
-        integrator.check_frame_shape(frame.dim1, frame.dim2)?;
-        Ok(task.execute_tiff(integrator, frame))
-    }))
-    .unwrap_or_else(|_| Err("integration worker panicked".to_owned()))
+    catch_unwind(AssertUnwindSafe(|| run_tiff(task, integrator, frame, path)))
+        .unwrap_or_else(|_| Err("integration worker panicked".to_owned()))
 }
 
 pub(crate) fn process_files_with_pool<T>(
@@ -278,36 +311,17 @@ pub(crate) fn process_files_with_pool<T>(
 ) -> Vec<(String, Result<T::Output, String>)>
 where
     T: IntegrationTask + Clone + 'static,
-    T::Output: 'static,
 {
     let total = filenames.len();
-    let (tx, rx) = mpsc::channel();
-    let chunk_size = total.div_ceil(pool.workers()).max(1);
-    for (worker, chunk) in filenames.chunks(chunk_size).enumerate() {
-        let paths = chunk.to_vec();
-        let integrator = Arc::clone(&integrator);
-        let task = task.clone();
-        let tx = tx.clone();
-        pool.submit(worker, move |frame| {
-            let results: Vec<_> = paths
-                .into_iter()
-                .map(|path| {
-                    let result = execute(&task, &integrator, frame, &path);
-                    (path, result)
-                })
-                .collect();
-            // Synchronous callers may change calibration immediately on return.
-            drop(integrator);
-            drop(task);
-            let _ = tx.send((worker, results));
-        });
+    let stream = process_files_streaming_with_pool(filenames, integrator, task, pool);
+    let mut ordered: Vec<_> = (0..total).map(|_| None).collect();
+    for (idx, path, res) in stream.into_receiver() {
+        ordered[idx] = Some((path, res));
     }
-    drop(tx);
-    let mut chunks: Vec<_> = rx.into_iter().collect();
-    chunks.sort_unstable_by_key(|r| r.0);
-    let results: Vec<_> = chunks.into_iter().flat_map(|(_, r)| r).collect();
-    assert_eq!(results.len(), total, "a file worker lost an output");
-    results
+    ordered
+        .into_iter()
+        .map(|slot| slot.expect("a file worker lost an output"))
+        .collect()
 }
 
 pub(crate) fn process_files_streaming_with_pool<T>(
@@ -318,29 +332,34 @@ pub(crate) fn process_files_streaming_with_pool<T>(
 ) -> StreamingBatch<T::Output>
 where
     T: IntegrationTask + Clone + 'static,
-    T::Output: 'static,
 {
     let (tx, rx) = mpsc::channel();
-    let chunk_size = filenames.len().div_ceil(pool.workers()).max(1);
-    for (worker, chunk) in filenames.chunks(chunk_size).enumerate() {
-        let start = worker * chunk_size;
-        let paths = chunk.to_vec();
-        let integrator = Arc::clone(&integrator);
-        let task = task.clone();
-        let tx = tx.clone();
-        pool.submit(worker, move |frame| {
-            for (offset, path) in paths.into_iter().enumerate() {
-                let result = execute(&task, &integrator, frame, &path);
-                if tx.send((start + offset, path, result)).is_err() {
-                    break;
+    let active_workers = pool.workers().min(filenames.len());
+    if let Some(base) = filenames.len().checked_div(active_workers) {
+        let rem = filenames.len() % active_workers;
+        let mut start = 0;
+        for worker in 0..active_workers {
+            let len = base + usize::from(worker < rem);
+            let paths = filenames[start..start + len].to_vec();
+            let chunk_start = start;
+            start += len;
+            let integrator = Arc::clone(&integrator);
+            let task = task.clone();
+            let tx = tx.clone();
+            pool.submit(worker, move |frame| {
+                for (offset, path) in paths.into_iter().enumerate() {
+                    let result = execute(&task, &integrator, frame, &path);
+                    if tx.send((chunk_start + offset, path, result)).is_err() {
+                        break;
+                    }
                 }
-            }
-            // Release the integrator before this job's sender: once the last
-            // sender is gone the consumer may change the integrator.
-            drop(integrator);
-            drop(task);
-            drop(tx);
-        });
+                // Release the integrator before this job's sender: once the last
+                // sender is gone the consumer may change the integrator.
+                drop(integrator);
+                drop(task);
+                drop(tx);
+            });
+        }
     }
     drop(tx);
     StreamingBatch { receiver: rx }
@@ -362,7 +381,6 @@ pub(crate) fn process_queue_with_pool<T>(
 ) -> StreamingBatch<T::Output>
 where
     T: IntegrationTask + Clone + 'static,
-    T::Output: 'static,
 {
     let (tx, rx) = mpsc::channel();
     submit_queue_jobs(work_rx, &integrator, &task, &pool, &control, &tx);
@@ -387,7 +405,6 @@ pub(super) fn submit_queue_jobs<T>(
     tx: &Sender<QueueResult<T::Output>>,
 ) where
     T: IntegrationTask + Clone + 'static,
-    T::Output: 'static,
 {
     let work_rx = Arc::new(Mutex::new(work_rx));
     for worker in 0..pool.workers() {

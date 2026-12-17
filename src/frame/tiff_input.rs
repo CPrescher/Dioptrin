@@ -1,5 +1,5 @@
 //! Worker-owned decoding storage; the public f64 `Frame` API is unchanged.
-use super::Frame;
+use super::{Frame, Pixel, with_decoding_result};
 use std::{
     fs::File,
     io::{BufReader, Read, Seek},
@@ -14,7 +14,6 @@ pub struct TiffFrame {
     pub(crate) dim1: usize,
     pub(crate) dim2: usize,
     name: String,
-    fallback: Option<Frame>,
 }
 
 impl Default for TiffFrame {
@@ -24,7 +23,6 @@ impl Default for TiffFrame {
             dim1: 0,
             dim2: 0,
             name: String::new(),
-            fallback: None,
         }
     }
 }
@@ -42,9 +40,8 @@ impl TiffFrame {
         // Never expose partially decoded pixels after an error.
         self.dim1 = 0;
         self.dim2 = 0;
-        self.fallback = None;
         let mut decoder = super::open_tiff(reader()?)?;
-        // Colour and other multi-sample files fail here, before either path.
+        // Colour and other multi-sample files fail here before decoding.
         super::require_single_channel(&mut decoder)?;
         let (width, height) = decoder.dimensions()?;
         let tiff::ColorType::Gray(bits) = decoder.colortype()? else {
@@ -83,7 +80,19 @@ impl TiffFrame {
             (2, 33..=64) => buffer!(I64, i64),
             (3, 32) => buffer!(F32, f32),
             (3, 64) => buffer!(F64, f64),
-            _ => return self.load_fallback(path),
+            _ => {
+                let format_name = match format {
+                    1 => "UnsignedInt",
+                    2 => "Int",
+                    3 => "IEEEFP",
+                    4 => "Void",
+                    _ => "unknown",
+                };
+                return Err(format!(
+                    "unsupported TIFF: sample format {format_name} ({format}) with {bits} bits per sample"
+                )
+                .into());
+            }
         }
         read_chunks(
             &mut decoder,
@@ -95,12 +104,9 @@ impl TiffFrame {
             },
         )?;
         // Flip in the compact typed buffer. CSR sees exactly the legacy row order.
-        macro_rules! flip {
-            ($($variant:ident),*) => { match &mut self.pixels { $(DecodingResult::$variant(v) => {
-                flip_rows(v, width as usize, height as usize);
-            })* }};
-        }
-        flip!(U8, U16, U32, U64, I8, I16, I32, I64, F32, F64);
+        with_decoding_result!(&mut self.pixels, |v| {
+            flip_rows(v, width as usize, height as usize);
+        });
         self.dim1 = height as usize;
         self.dim2 = width as usize;
         self.name.clear();
@@ -143,42 +149,13 @@ impl TiffFrame {
         Ok(())
     }
 
-    /// Load `path` through the f64 `Frame` reader, for single-channel TIFFs
-    /// whose sample format and bit depth the typed path does not handle.
-    /// With tiff 0.8 every such file also fails in the `Frame` reader, so
-    /// this returns the decoder's error; colour files are rejected before
-    /// this. On success `dim1`/`dim2` are set to that frame's shape, so shape
-    /// checks see the real image and not 0 x 0.
-    fn load_fallback(&mut self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let frame = Frame::from_tiff(path.to_owned())?;
-        self.dim1 = frame.dim1;
-        self.dim2 = frame.dim2;
-        self.name.clear();
-        self.name.push_str(path);
-        self.fallback = Some(frame);
-        Ok(())
-    }
-
-    pub(crate) fn legacy(&self) -> Option<&Frame> {
-        self.fallback.as_ref()
-    }
-
     /// Compatibility path for custom tasks and statistics that consume f64 frames.
     pub fn to_frame(&self) -> Frame {
-        if let Some(f) = &self.fallback {
-            return Frame {
-                name: f.name.clone(),
-                data: f.data.clone(),
-                dim1: f.dim1,
-                dim2: f.dim2,
-            };
-        }
-        macro_rules! convert {
-            ($($variant:ident),*) => { match &self.pixels { $(DecodingResult::$variant(v) => v.iter().map(|&x| x as f64).collect(),)* }};
-        }
         Frame {
             name: self.name.clone(),
-            data: convert!(U8, U16, U32, U64, I8, I16, I32, I64, F32, F64),
+            data: with_decoding_result!(&self.pixels, |v| {
+                v.iter().map(|&x| x.to_f64()).collect()
+            }),
             dim1: self.dim1,
             dim2: self.dim2,
         }

@@ -256,9 +256,6 @@ impl IntegrationTask for Integration2DOnAzimuthalRange {
             self.errors,
         )
     }
-    fn execute_tiff(&self, integrator: &Integrator, frame: &TiffFrame) -> Self::Output {
-        self.execute(integrator, &frame.to_frame())
-    }
     fn integrate2d_method(&self) -> Option<&'static str> {
         Some("integrate2d_on_azimuthal_range")
     }
@@ -328,69 +325,23 @@ where
             .map(|f| (f.clone(), Err(message.clone())))
             .collect();
     }
-    let num_workers = num_workers.max(1);
-    let num_files = filenames.len();
-
-    // Distribute files across workers
-    let chunk_size = num_files.div_ceil(num_workers).max(1);
-    let mut handles = Vec::new();
-    let mut file_chunks = Vec::new();
-
-    for chunk_files in filenames.chunks(chunk_size) {
-        file_chunks.push(chunk_files.to_vec());
+    if filenames.is_empty() {
+        return Vec::new();
     }
-
-    for chunk in file_chunks {
-        let integrator = Arc::clone(&integrator);
-        let task = task.clone();
-
-        let handle = thread::spawn(move || {
-            // Create thread pool for this worker
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(num_threads)
-                .build()
-                .expect("failed to build thread pool");
-
-            let mut results = Vec::new();
-            // Reuse one Frame per worker so the 80 MB f64 buffer is allocated
-            // once instead of per file.
-            let mut frame = Frame {
-                name: String::new(),
-                data: Vec::new(),
-                dim1: 0,
-                dim2: 0,
-            };
-
-            for filename in chunk {
-                let result = pool.install(|| match frame.reload_from_tiff(filename.clone()) {
-                    Ok(()) => run(&task, &integrator, &frame),
-                    Err(e) => Err(e.to_string()),
-                });
-
-                results.push((filename, result));
-            }
-
-            results
-        });
-
-        handles.push(handle);
-    }
-
-    // Collect results from all workers
-    let mut all_results = Vec::new();
-    for handle in handles {
-        let result = handle.join();
-        match result {
-            Ok(mut worker_results) => {
-                all_results.append(&mut worker_results);
-            }
-            Err(_) => {
-                eprintln!("Worker thread panicked");
-            }
+    let workers = num_workers.max(1).min(filenames.len());
+    let pool = match file_workers::FileWorkers::new(workers, num_threads) {
+        Ok(pool) => pool,
+        Err(err) => {
+            return filenames
+                .iter()
+                .map(|path| (path.clone(), Err(err.clone())))
+                .collect();
         }
-    }
-
-    all_results
+    };
+    let results =
+        file_workers::process_files_with_pool(filenames, integrator, task, Arc::clone(&pool));
+    pool.shutdown();
+    results
 }
 
 /// Process multiple files sequentially (single-threaded).
@@ -444,17 +395,14 @@ where
             .map(|f| (f.clone(), Err(message.clone())))
             .collect();
     }
-    let mut results = Vec::new();
-
-    for filename in filenames {
-        let result = Frame::from_tiff(filename.clone())
-            .map_err(|e| e.to_string())
-            .and_then(|frame| run(&task, integrator, &frame));
-
-        results.push((filename.clone(), result));
-    }
-
-    results
+    let mut frame = TiffFrame::default();
+    filenames
+        .iter()
+        .map(|filename| {
+            let result = file_workers::run_tiff(&task, integrator, &mut frame, filename);
+            (filename.clone(), result)
+        })
+        .collect()
 }
 
 /// One queued input of a stream, with its position in the input.
@@ -995,5 +943,54 @@ mod tests {
         for file in [good, other] {
             std::fs::remove_file(file).unwrap();
         }
+    }
+
+    #[test]
+    fn process_files_releases_integrator_and_handles_uneven_chunks() {
+        let dir = std::env::temp_dir();
+        let tag = std::process::id();
+        let path = dir
+            .join(format!("dioptrin-batch-release-{tag}.tif"))
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let pixels = vec![10u16; 9];
+        tiff::encoder::TiffEncoder::new(std::fs::File::create(&path).unwrap())
+            .unwrap()
+            .write_image::<tiff::encoder::colortype::Gray16>(3, 3, &pixels)
+            .unwrap();
+
+        // 5 files across 4 workers exercises quotient/remainder distribution.
+        let files = vec![path.clone(); 5];
+        let integrator = Arc::new(
+            Integrator::new(Geometry::new(3, 3, test_poni()))
+                .with_method(IntegrationMethod::Counting),
+        );
+        let results = process_files(
+            &files,
+            Arc::clone(&integrator),
+            Integration1D { n_bins: 4 },
+            4,
+            1,
+        );
+        assert_eq!(Arc::strong_count(&integrator), 1);
+        assert_eq!(results.len(), 5);
+        assert!(results.iter().all(|(p, r)| p == &path && r.is_ok()));
+
+        // Sequential helper preserves panic propagation for panicking custom tasks.
+        #[derive(Clone, Copy)]
+        struct PanicTask;
+        impl IntegrationTask for PanicTask {
+            type Output = ();
+            fn execute(&self, _: &Integrator, _: &Frame) {
+                panic!("custom task panic");
+            }
+        }
+        let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            process_files_sequential(&files[..1], &integrator, PanicTask)
+        }));
+        assert!(caught.is_err());
+
+        std::fs::remove_file(path).unwrap();
     }
 }

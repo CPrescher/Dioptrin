@@ -157,7 +157,6 @@ impl Integrator {
         Some(results.map(|(r, y, e)| (r, y, errors.then_some(e))))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn integrate1d_pixels_from_slice<P: crate::frame::Pixel>(
         &self,
         data: &[P],

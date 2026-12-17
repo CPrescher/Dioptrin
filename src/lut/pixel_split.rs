@@ -44,92 +44,43 @@ fn intersect_with_y(p0: (f64, f64), p1: (f64, f64), y_edge: f64) -> (f64, f64) {
     (p0.0 + t * (p1.0 - p0.0), y_edge)
 }
 
-/// Clip polygon against x >= x_min.
-fn clip_left_into(poly: &[(f64, f64)], x_min: f64, out: &mut Vec<(f64, f64)>) {
+/// Clip polygon against one axis-aligned half-plane.
+#[inline(always)]
+fn clip_edge_into<const IS_Y: bool, const KEEP_GE: bool>(
+    poly: &[(f64, f64)],
+    edge: f64,
+    out: &mut Vec<(f64, f64)>,
+) {
     out.clear();
     if poly.is_empty() {
         return;
     }
-    let mut prev = poly[poly.len() - 1];
-    let mut prev_inside = prev.0 >= x_min;
-    for &curr in poly {
-        let curr_inside = curr.0 >= x_min;
-        if curr_inside {
-            if !prev_inside {
-                out.push(intersect_with_x(prev, curr, x_min));
-            }
-            out.push(curr);
-        } else if prev_inside {
-            out.push(intersect_with_x(prev, curr, x_min));
+    let inside = |p: (f64, f64)| {
+        let coord = if IS_Y { p.1 } else { p.0 };
+        if KEEP_GE {
+            coord >= edge
+        } else {
+            coord <= edge
         }
-        prev = curr;
-        prev_inside = curr_inside;
-    }
-}
-
-/// Clip polygon against x <= x_max.
-fn clip_right_into(poly: &[(f64, f64)], x_max: f64, out: &mut Vec<(f64, f64)>) {
-    out.clear();
-    if poly.is_empty() {
-        return;
-    }
-    let mut prev = poly[poly.len() - 1];
-    let mut prev_inside = prev.0 <= x_max;
-    for &curr in poly {
-        let curr_inside = curr.0 <= x_max;
-        if curr_inside {
-            if !prev_inside {
-                out.push(intersect_with_x(prev, curr, x_max));
-            }
-            out.push(curr);
-        } else if prev_inside {
-            out.push(intersect_with_x(prev, curr, x_max));
+    };
+    let intersect = |p0: (f64, f64), p1: (f64, f64)| {
+        if IS_Y {
+            intersect_with_y(p0, p1, edge)
+        } else {
+            intersect_with_x(p0, p1, edge)
         }
-        prev = curr;
-        prev_inside = curr_inside;
-    }
-}
-
-/// Clip polygon against y >= y_min.
-fn clip_bottom_into(poly: &[(f64, f64)], y_min: f64, out: &mut Vec<(f64, f64)>) {
-    out.clear();
-    if poly.is_empty() {
-        return;
-    }
+    };
     let mut prev = poly[poly.len() - 1];
-    let mut prev_inside = prev.1 >= y_min;
+    let mut prev_inside = inside(prev);
     for &curr in poly {
-        let curr_inside = curr.1 >= y_min;
+        let curr_inside = inside(curr);
         if curr_inside {
             if !prev_inside {
-                out.push(intersect_with_y(prev, curr, y_min));
+                out.push(intersect(prev, curr));
             }
             out.push(curr);
         } else if prev_inside {
-            out.push(intersect_with_y(prev, curr, y_min));
-        }
-        prev = curr;
-        prev_inside = curr_inside;
-    }
-}
-
-/// Clip polygon against y <= y_max.
-fn clip_top_into(poly: &[(f64, f64)], y_max: f64, out: &mut Vec<(f64, f64)>) {
-    out.clear();
-    if poly.is_empty() {
-        return;
-    }
-    let mut prev = poly[poly.len() - 1];
-    let mut prev_inside = prev.1 <= y_max;
-    for &curr in poly {
-        let curr_inside = curr.1 <= y_max;
-        if curr_inside {
-            if !prev_inside {
-                out.push(intersect_with_y(prev, curr, y_max));
-            }
-            out.push(curr);
-        } else if prev_inside {
-            out.push(intersect_with_y(prev, curr, y_max));
+            out.push(intersect(prev, curr));
         }
         prev = curr;
         prev_inside = curr_inside;
@@ -146,20 +97,34 @@ pub(super) fn clip_polygon_rect_scratch<'a>(
     buf1: &'a mut Vec<(f64, f64)>,
     buf2: &'a mut Vec<(f64, f64)>,
 ) -> &'a [(f64, f64)] {
-    clip_left_into(poly, x_min, buf1);
+    clip_edge_into::<false, true>(poly, x_min, buf1);
     if buf1.is_empty() {
         return &buf1[..];
     }
-    clip_right_into(buf1, x_max, buf2);
+    clip_edge_into::<false, false>(buf1, x_max, buf2);
     if buf2.is_empty() {
         return &buf2[..];
     }
-    clip_bottom_into(buf2, y_min, buf1);
+    clip_edge_into::<true, true>(buf2, y_min, buf1);
     if buf1.is_empty() {
         return &buf1[..];
     }
-    clip_top_into(buf1, y_max, buf2);
+    clip_edge_into::<true, false>(buf1, y_max, buf2);
     &buf2[..]
+}
+
+#[inline(always)]
+fn min_max4(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    let (mut lo, mut hi) = (a, a);
+    for v in [b, c, d] {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    (lo, hi)
 }
 
 /// Unwrap an angle to stay within +/- PI of a reference value.
@@ -259,16 +224,7 @@ pub(crate) fn lut1d_ps_fractions(
                     return (acc, buf1, buf2);
                 }
 
-                let mut rmin = r00;
-                let mut rmax = r00;
-                for v in [r01, r10, r11] {
-                    if v < rmin {
-                        rmin = v;
-                    }
-                    if v > rmax {
-                        rmax = v;
-                    }
-                }
+                let (rmin, rmax) = min_max4(r00, r01, r10, r11);
 
                 let mut start = ((rmin - min) / step).floor() as isize;
                 let mut end = ((rmax - min) / step).floor() as isize;
@@ -282,16 +238,7 @@ pub(crate) fn lut1d_ps_fractions(
                     end = n_points as isize - 1;
                 }
 
-                let mut amin = a00;
-                let mut amax = a00;
-                for v in [a01, a10, a11] {
-                    if v < amin {
-                        amin = v;
-                    }
-                    if v > amax {
-                        amax = v;
-                    }
-                }
+                let (amin, amax) = min_max4(a00, a01, a10, a11);
 
                 for b in start..=end {
                     let bin_min = min + b as f64 * step;
@@ -454,6 +401,92 @@ pub fn build_lut1d_ps_csr_with_range(
     lut1d_from_fractions(buckets, min, step)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn visit_pixel_2d_overlaps(
+    geometry: &Geometry,
+    radial: &[f64],
+    azimuthal: &[f64],
+    radial_corners: &[f64],
+    azimuthal_corners: &[f64],
+    n_radial: usize,
+    n_azimuthal: usize,
+    min_radial: f64,
+    step_radial: f64,
+    min_azimuthal: f64,
+    step_azimuthal: f64,
+    idx: usize,
+    buf1: &mut Vec<(f64, f64)>,
+    buf2: &mut Vec<(f64, f64)>,
+    mut emit: impl FnMut(usize, f64),
+) {
+    let [i00, i01, i11, i10] = geometry.corner_indices(idx);
+
+    let r00 = radial_corners[i00];
+    let r01 = radial_corners[i01];
+    let r10 = radial_corners[i10];
+    let r11 = radial_corners[i11];
+
+    let center_azimuthal = azimuthal[idx];
+    let a00 = unwrap_angle(azimuthal_corners[i00], center_azimuthal);
+    let a01 = unwrap_angle(azimuthal_corners[i01], center_azimuthal);
+    let a10 = unwrap_angle(azimuthal_corners[i10], center_azimuthal);
+    let a11 = unwrap_angle(azimuthal_corners[i11], center_azimuthal);
+
+    let poly = [(r00, a00), (r01, a01), (r11, a11), (r10, a10)];
+    let area_total = polygon_area(&poly).abs();
+    if !area_total.is_finite() || area_total <= 0.0 {
+        let rb = histogram::get_bin_clamped(radial[idx], min_radial, step_radial, n_radial);
+        let ab = histogram::get_bin_wrapped(
+            center_azimuthal,
+            min_azimuthal,
+            step_azimuthal,
+            n_azimuthal,
+        );
+        emit(ab * n_radial + rb, 1.0);
+        return;
+    }
+
+    let (rmin, rmax) = min_max4(r00, r01, r10, r11);
+    let (amin, amax) = min_max4(a00, a01, a10, a11);
+
+    let mut r_start = ((rmin - min_radial) / step_radial).floor() as isize;
+    let mut r_end = ((rmax - min_radial) / step_radial).floor() as isize;
+    if r_end < 0 || r_start >= n_radial as isize {
+        return;
+    }
+    if r_start < 0 {
+        r_start = 0;
+    }
+    if r_end >= n_radial as isize {
+        r_end = n_radial as isize - 1;
+    }
+
+    let a_start = ((amin - min_azimuthal) / step_azimuthal).floor() as isize;
+    let a_end = ((amax - min_azimuthal) / step_azimuthal).floor() as isize;
+    if a_start > a_end {
+        return;
+    }
+
+    for br in r_start..=r_end {
+        let r0 = min_radial + br as f64 * step_radial;
+        let r1 = r0 + step_radial;
+        for ba in a_start..=a_end {
+            let a0 = min_azimuthal + ba as f64 * step_azimuthal;
+            let a1 = a0 + step_azimuthal;
+            let clipped = clip_polygon_rect_scratch(&poly, r0, r1, a0, a1, buf1, buf2);
+            let area = polygon_area(clipped).abs();
+            if !area.is_finite() || area <= 0.0 {
+                continue;
+            }
+            let row_azimuthal =
+                ((ba % n_azimuthal as isize) + n_azimuthal as isize) % n_azimuthal as isize;
+            let row = row_azimuthal as usize * n_radial + br as usize;
+            emit(row, area);
+        }
+    }
+}
+
 fn build_lut2d_ps_csr_with_azimuthal(
     geometry: &Geometry,
     radial: &[f64],
@@ -465,11 +498,20 @@ fn build_lut2d_ps_csr_with_azimuthal(
 ) -> Lut2d {
     assert_eq!(radial.len(), geometry.size());
     assert_eq!(azimuthal.len(), geometry.size());
+    assert!(
+        n_radial > 0 && n_azimuthal > 0,
+        "n_radial and n_azimuthal must be positive"
+    );
+    let rows = n_radial
+        .checked_mul(n_azimuthal)
+        .and_then(|n| n.checked_add(1).map(|_| n))
+        .expect("2D pixel-split LUT dimensions overflow");
 
     let wavelength = geometry.poni.wavelength;
 
     let (tth_corners, azimuthal_corners) = geometry.angular_corners();
     let radial_corners = unit.convert_from_tth(&tth_corners, wavelength);
+    drop(tth_corners);
 
     let min_radial = math::min(&radial_corners);
     let mut max_radial = math::max(&radial_corners);
@@ -478,7 +520,10 @@ fn build_lut2d_ps_csr_with_azimuthal(
 
     let (min_azimuthal, step_azimuthal) = match azimuthal_range {
         Some((start, step)) => {
-            assert!(step > 0.0, "azimuthal_step must be positive");
+            assert!(
+                start.is_finite() && step.is_finite() && step > 0.0,
+                "azimuthal_start must be finite and azimuthal_step must be finite and positive"
+            );
             (start - 0.5 * step, step)
         }
         None => {
@@ -490,95 +535,29 @@ fn build_lut2d_ps_csr_with_azimuthal(
         }
     };
 
-    let rows = n_radial * n_azimuthal;
-
     let counts: Vec<AtomicUsize> = (0..rows).map(|_| AtomicUsize::new(0)).collect();
     (0..radial.len()).into_par_iter().for_each_init(
         || (Vec::with_capacity(8), Vec::with_capacity(8)),
         |(buf1, buf2), idx| {
-            let [i00, i01, i11, i10] = geometry.corner_indices(idx);
-
-            let r00 = radial_corners[i00];
-            let r01 = radial_corners[i01];
-            let r10 = radial_corners[i10];
-            let r11 = radial_corners[i11];
-
-            let center_azimuthal = azimuthal[idx];
-            let a00 = unwrap_angle(azimuthal_corners[i00], center_azimuthal);
-            let a01 = unwrap_angle(azimuthal_corners[i01], center_azimuthal);
-            let a10 = unwrap_angle(azimuthal_corners[i10], center_azimuthal);
-            let a11 = unwrap_angle(azimuthal_corners[i11], center_azimuthal);
-
-            let poly = [(r00, a00), (r01, a01), (r11, a11), (r10, a10)];
-            let area_total = polygon_area(&poly).abs();
-            if area_total <= 0.0 {
-                let rb = histogram::get_bin_clamped(radial[idx], min_radial, step_radial, n_radial);
-                let ab = histogram::get_bin_wrapped(
-                    center_azimuthal,
-                    min_azimuthal,
-                    step_azimuthal,
-                    n_azimuthal,
-                );
-                counts[ab * n_radial + rb].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-
-            let mut rmin = r00;
-            let mut rmax = r00;
-            for v in [r01, r10, r11] {
-                if v < rmin {
-                    rmin = v;
-                }
-                if v > rmax {
-                    rmax = v;
-                }
-            }
-            let mut amin = a00;
-            let mut amax = a00;
-            for v in [a01, a10, a11] {
-                if v < amin {
-                    amin = v;
-                }
-                if v > amax {
-                    amax = v;
-                }
-            }
-
-            let mut r_start = ((rmin - min_radial) / step_radial).floor() as isize;
-            let mut r_end = ((rmax - min_radial) / step_radial).floor() as isize;
-            if r_end < 0 || r_start >= n_radial as isize {
-                return;
-            }
-            if r_start < 0 {
-                r_start = 0;
-            }
-            if r_end >= n_radial as isize {
-                r_end = n_radial as isize - 1;
-            }
-
-            let a_start = ((amin - min_azimuthal) / step_azimuthal).floor() as isize;
-            let a_end = ((amax - min_azimuthal) / step_azimuthal).floor() as isize;
-            if a_start > a_end {
-                return;
-            }
-
-            for br in r_start..=r_end {
-                let r0 = min_radial + br as f64 * step_radial;
-                let r1 = r0 + step_radial;
-                for ba in a_start..=a_end {
-                    let a0 = min_azimuthal + ba as f64 * step_azimuthal;
-                    let a1 = a0 + step_azimuthal;
-                    let clipped = clip_polygon_rect_scratch(&poly, r0, r1, a0, a1, buf1, buf2);
-                    let area = polygon_area(clipped).abs();
-                    if area <= 0.0 {
-                        continue;
-                    }
-                    let row_azimuthal =
-                        ((ba % n_azimuthal as isize) + n_azimuthal as isize) % n_azimuthal as isize;
-                    let row = row_azimuthal as usize * n_radial + br as usize;
+            visit_pixel_2d_overlaps(
+                geometry,
+                radial,
+                azimuthal,
+                &radial_corners,
+                &azimuthal_corners,
+                n_radial,
+                n_azimuthal,
+                min_radial,
+                step_radial,
+                min_azimuthal,
+                step_azimuthal,
+                idx,
+                buf1,
+                buf2,
+                |row, _| {
                     counts[row].fetch_add(1, Ordering::Relaxed);
-                }
-            }
+                },
+            );
         },
     );
 
@@ -586,6 +565,7 @@ fn build_lut2d_ps_csr_with_azimuthal(
     for r in 0..rows {
         row_ptr[r + 1] = row_ptr[r] + counts[r].load(Ordering::Relaxed);
     }
+    drop(counts);
     let total = *row_ptr.last().unwrap();
     let col_idx: Vec<AtomicUsize> = (0..total).map(|_| AtomicUsize::new(0)).collect();
     let values: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
@@ -594,96 +574,32 @@ fn build_lut2d_ps_csr_with_azimuthal(
     (0..radial.len()).into_par_iter().for_each_init(
         || (Vec::with_capacity(8), Vec::with_capacity(8)),
         |(buf1, buf2), idx| {
-            let [i00, i01, i11, i10] = geometry.corner_indices(idx);
-
-            let r00 = radial_corners[i00];
-            let r01 = radial_corners[i01];
-            let r10 = radial_corners[i10];
-            let r11 = radial_corners[i11];
-
-            let center_azimuthal = azimuthal[idx];
-            let a00 = unwrap_angle(azimuthal_corners[i00], center_azimuthal);
-            let a01 = unwrap_angle(azimuthal_corners[i01], center_azimuthal);
-            let a10 = unwrap_angle(azimuthal_corners[i10], center_azimuthal);
-            let a11 = unwrap_angle(azimuthal_corners[i11], center_azimuthal);
-
-            let poly = [(r00, a00), (r01, a01), (r11, a11), (r10, a10)];
-            let area_total = polygon_area(&poly).abs();
-            if area_total <= 0.0 {
-                let rb = histogram::get_bin_clamped(radial[idx], min_radial, step_radial, n_radial);
-                let ab = histogram::get_bin_wrapped(
-                    center_azimuthal,
-                    min_azimuthal,
-                    step_azimuthal,
-                    n_azimuthal,
-                );
-                let row = ab * n_radial + rb;
-                let p = next[row].fetch_add(1, Ordering::Relaxed);
-                col_idx[p].store(idx, Ordering::Relaxed);
-                values[p].store(1.0f64.to_bits(), Ordering::Relaxed);
-                return;
-            }
-
-            let mut rmin = r00;
-            let mut rmax = r00;
-            for v in [r01, r10, r11] {
-                if v < rmin {
-                    rmin = v;
-                }
-                if v > rmax {
-                    rmax = v;
-                }
-            }
-            let mut amin = a00;
-            let mut amax = a00;
-            for v in [a01, a10, a11] {
-                if v < amin {
-                    amin = v;
-                }
-                if v > amax {
-                    amax = v;
-                }
-            }
-
-            let mut r_start = ((rmin - min_radial) / step_radial).floor() as isize;
-            let mut r_end = ((rmax - min_radial) / step_radial).floor() as isize;
-            if r_end < 0 || r_start >= n_radial as isize {
-                return;
-            }
-            if r_start < 0 {
-                r_start = 0;
-            }
-            if r_end >= n_radial as isize {
-                r_end = n_radial as isize - 1;
-            }
-
-            let a_start = ((amin - min_azimuthal) / step_azimuthal).floor() as isize;
-            let a_end = ((amax - min_azimuthal) / step_azimuthal).floor() as isize;
-            if a_start > a_end {
-                return;
-            }
-
-            for br in r_start..=r_end {
-                let r0 = min_radial + br as f64 * step_radial;
-                let r1 = r0 + step_radial;
-                for ba in a_start..=a_end {
-                    let a0 = min_azimuthal + ba as f64 * step_azimuthal;
-                    let a1 = a0 + step_azimuthal;
-                    let clipped = clip_polygon_rect_scratch(&poly, r0, r1, a0, a1, buf1, buf2);
-                    let area = polygon_area(clipped).abs();
-                    if area <= 0.0 {
-                        continue;
-                    }
-                    let row_azimuthal =
-                        ((ba % n_azimuthal as isize) + n_azimuthal as isize) % n_azimuthal as isize;
-                    let row = row_azimuthal as usize * n_radial + br as usize;
+            visit_pixel_2d_overlaps(
+                geometry,
+                radial,
+                azimuthal,
+                &radial_corners,
+                &azimuthal_corners,
+                n_radial,
+                n_azimuthal,
+                min_radial,
+                step_radial,
+                min_azimuthal,
+                step_azimuthal,
+                idx,
+                buf1,
+                buf2,
+                |row, weight| {
                     let p = next[row].fetch_add(1, Ordering::Relaxed);
                     col_idx[p].store(idx, Ordering::Relaxed);
-                    values[p].store(area.to_bits(), Ordering::Relaxed);
-                }
-            }
+                    values[p].store(weight.to_bits(), Ordering::Relaxed);
+                },
+            );
         },
     );
+    drop(next);
+    drop(radial_corners);
+    drop(azimuthal_corners);
 
     // The atomics have the same layout as their values, so these collects
     // typically reuse the buffers in place (a std optimization, not a guarantee).

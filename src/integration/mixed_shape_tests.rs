@@ -172,7 +172,6 @@ fn typed_tiff_threads_match_float_references_across_shapes() {
                 .unwrap();
             let mut image = TiffFrame::default();
             image.reload(path.to_str().unwrap()).unwrap();
-            assert!(image.legacy().is_none());
             assert!(matches!(
                 image.pixels,
                 tiff::decoder::DecodingResult::U32(_)
