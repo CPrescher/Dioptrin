@@ -61,9 +61,9 @@ pub struct Geometry {
     shared_corners: bool,
 }
 
-/// Scalar sampling transform with the same operation order as the vector geometry
-/// routines. Supersampling reuses this transform instead of allocating coordinate
-/// arrays for every detector row.
+/// Scalar sampling transform shared by [`Geometry`] array evaluation and
+/// supersampling LUT builders, avoiding intermediate full-detector coordinate
+/// allocations.
 pub(crate) struct SubpixelTransform {
     detector: Option<Arc<Detector>>,
     shape: [usize; 2],
@@ -76,14 +76,17 @@ pub(crate) struct SubpixelTransform {
 }
 
 impl SubpixelTransform {
-    fn position(&self, d1: f64, d2: f64) -> (f64, f64, f64) {
+    #[inline]
+    fn detector_p123(&self, d1: f64, d2: f64) -> (f64, f64, f64) {
         let [dz, y, x] = self
             .detector
             .as_ref()
             .map(|d| d.position(self.shape, d1, d2))
             .unwrap_or([0., d1 * self.pixel1, d2 * self.pixel2]);
-        self.physical_position([dz, y, x])
+        (y - self.poni1, x - self.poni2, self.distance + dz)
     }
+
+    #[inline]
     fn physical_position(&self, p: [f64; 3]) -> (f64, f64, f64) {
         let p1 = p[1] - self.poni1;
         let p2 = p[2] - self.poni2;
@@ -95,11 +98,31 @@ impl SubpixelTransform {
         )
     }
 
+    #[inline]
+    fn position(&self, d1: f64, d2: f64) -> (f64, f64, f64) {
+        let (p1, p2, distance) = self.detector_p123(d1, d2);
+        (
+            math::f_x1(&p1, &p2, &distance, &self.trig),
+            math::f_x2(&p1, &p2, &distance, &self.trig),
+            math::f_x3(&p1, &p2, &distance, &self.trig),
+        )
+    }
+
+    #[inline]
     pub(crate) fn tth(&self, d1: f64, d2: f64) -> f64 {
         let (x, y, z) = self.position(d1, d2);
         math::f_tth(&x, &y, &z)
     }
 
+    #[inline]
+    pub(crate) fn azimuth(&self, d1: f64, d2: f64) -> f64 {
+        let (p1, p2, distance) = self.detector_p123(d1, d2);
+        let x = math::f_x1(&p1, &p2, &distance, &self.trig);
+        let y = math::f_x2(&p1, &p2, &distance, &self.trig);
+        math::f_azimuth(&x, &y)
+    }
+
+    #[inline]
     pub(crate) fn tth_and_azimuth(&self, d1: f64, d2: f64) -> (f64, f64) {
         let (x, y, z) = self.position(d1, d2);
         (math::f_tth(&x, &y, &z), math::f_azimuth(&x, &y))
@@ -277,178 +300,14 @@ impl Geometry {
         (d1, d2)
     }
 
-    /// Calculates the pixel positions in the detector reference coordinate system
-    /// whereby the lower left corner of the detector is (0, 0). return coordinates
-    /// are in cartesian coordinates. Be aware that y and x are swapped in this framework.
-    /// This results in | being the d1 direction and _ being the d2 direction
-    ///
-    /// Arguments:
-    ///   * `d1` - pixel positions in Y image (|) direction
-    ///   * `d2` - pixel positions in X image (_) direction
-    fn calc_pixel_position_det_reference(&self, d1: &[f64], d2: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        assert!(d1.len() == d2.len());
-
-        let pixel1 = self.poni.pixel1;
-        let pixel2 = self.poni.pixel2;
-
-        let mut d1_cart = Vec::with_capacity(d1.len());
-        let mut d2_cart = Vec::with_capacity(d1.len());
-
-        for i in 0..d1.len() {
-            d1_cart.push(d1[i] * pixel1);
-            d2_cart.push(d2[i] * pixel2);
-        }
-        (d1_cart, d2_cart)
-    }
-
-    /// Calculates the pixel center positions of all pixels in the detector reference
-    /// coordinate system/ return coordinates are in cartesian coordinates. Be aware
-    /// that y and x are swapped in this framework. This results in | being the d1
-    /// direction and _ being the d2 direction
-    fn calc_pixel_position_det_reference_all(&self) -> (Vec<f64>, Vec<f64>) {
-        let mut d1_cart = Vec::with_capacity(self.size());
-        let mut d2_cart = Vec::with_capacity(self.size());
-
-        for i in 0..self.dim1 {
-            for j in 0..self.dim2 {
-                d1_cart.push((i as f64 + 0.5) * self.poni.pixel1);
-                d2_cart.push((j as f64 + 0.5) * self.poni.pixel2);
-            }
-        }
-
-        (d1_cart, d2_cart)
-    }
-
-    /// Calculates the pixel center positions of all pixels in the PONI reference
-    /// coordinate system. return coordinates are in cartesian coordinates. Be aware
-    /// that y and x are swapped in this framework. This results in | being the d1 (first)
-    /// direction and _ being the d2 (second) direction.
-    fn calc_pixel_positions_with_poni_reference_all(&self) -> (Vec<f64>, Vec<f64>) {
-        let size = self.size();
-        let (d1_cart, d2_cart) = self.calc_pixel_position_det_reference_all();
-
-        let mut d1_cart_poni = Vec::with_capacity(size);
-        let mut d2_cart_poni = Vec::with_capacity(size);
-
-        let poni1 = self.poni.poni1;
-        let poni2 = self.poni.poni2;
-
-        for i in 0..size {
-            d1_cart_poni.push(d1_cart[i] - poni1);
-            d2_cart_poni.push(d2_cart[i] - poni2);
-        }
-        (d1_cart_poni, d2_cart_poni)
-    }
-
-    /// Converts detector referenced coordinates into the PONI reference.
-    /// Both arguments need to be of the same length. The detector referenced coordinates could come
-    /// from the calc_pixel_position_det_reference() function.
-    ///
-    /// Arguments:
-    ///  * `d1` - d1 in Y image (|) direction with detector reference in meters
-    ///  * `d2` - d2 in X image (_) direction with detector reference in meters
-    fn calc_pixel_positions_with_poni_reference(
-        &self,
-        d1: &[f64],
-        d2: &[f64],
-    ) -> (Vec<f64>, Vec<f64>) {
-        assert!(d1.len() == d2.len());
-
-        let mut d1_cart_poni = Vec::with_capacity(d1.len());
-        let mut d2_cart_poni = Vec::with_capacity(d2.len());
-
-        let poni1 = self.poni.poni1;
-        let poni2 = self.poni.poni2;
-
-        for i in 0..d1.len() {
-            d1_cart_poni.push(d1[i] - poni1);
-            d2_cart_poni.push(d2[i] - poni2);
-        }
-        (d1_cart_poni, d2_cart_poni)
-    }
-
-    /// Calculates all pixel center positions in the sample reference coordinate system
-    fn calc_pixel_positions_with_sample_reference_all(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        if self.requires_detector_transform() {
-            let t = self.subpixel_transform();
-            let mut x = Vec::with_capacity(self.size());
-            let mut y = Vec::with_capacity(self.size());
-            let mut z = Vec::with_capacity(self.size());
-            for r in 0..self.dim1 {
-                for c in 0..self.dim2 {
-                    let (a, b, d) = t.position(r as f64 + 0.5, c as f64 + 0.5);
-                    x.push(a);
-                    y.push(b);
-                    z.push(d);
-                }
-            }
-            return (x, y, z);
-        }
-        let (d1_cart_poni, d2_cart_poni) = self.calc_pixel_positions_with_poni_reference_all();
-        let tc = math::TrigonometricConstants::new(&self.poni);
-
-        let x_sample: Vec<f64> = d1_cart_poni
-            .par_iter()
-            .zip(&d2_cart_poni)
-            .map(|(d1, d2)| math::f_x1(d1, d2, &self.poni.distance, &tc))
-            .collect();
-
-        let y_sample: Vec<f64> = d1_cart_poni
-            .par_iter()
-            .zip(&d2_cart_poni)
-            .map(|(d1, d2)| math::f_x2(d1, d2, &self.poni.distance, &tc))
-            .collect();
-
-        let z_sample: Vec<f64> = d1_cart_poni
-            .par_iter()
-            .zip(&d2_cart_poni)
-            .map(|(d1, d2)| math::f_x3(d1, d2, &self.poni.distance, &tc))
-            .collect();
-
-        (x_sample, y_sample, z_sample)
-    }
-
-    /// Calculates the x, y, z positions in sample reference of given the coordinates in poni reference.
-    ///
-    /// Arguments:
-    ///   * `d1_cart_poni` - d1 in Y image (|) direction with poni reference in meters
-    ///   * `d2_cart_poni` - d2 in X image (_) direction with poni reference in meters
-    fn calc_pixel_positions_with_sample_reference(
-        &self,
-        d1_cart_poni: &[f64],
-        d2_cart_poni: &[f64],
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let tc = math::TrigonometricConstants::new(&self.poni);
-
-        let x_sample: Vec<f64> = d1_cart_poni
-            .par_iter()
-            .zip(d2_cart_poni)
-            .map(|(d1, d2)| math::f_x1(d1, d2, &self.poni.distance, &tc))
-            .collect();
-
-        let y_sample: Vec<f64> = d1_cart_poni
-            .par_iter()
-            .zip(d2_cart_poni)
-            .map(|(d1, d2)| math::f_x2(d1, d2, &self.poni.distance, &tc))
-            .collect();
-
-        let z_sample: Vec<f64> = d1_cart_poni
-            .par_iter()
-            .zip(d2_cart_poni)
-            .map(|(d1, d2)| math::f_x3(d1, d2, &self.poni.distance, &tc))
-            .collect();
-
-        (x_sample, y_sample, z_sample)
-    }
-
     /// Calculates the two theta angle in radians for each pixel in the detector
     pub fn calc_tth_all(&self) -> Vec<f64> {
-        let (x_sample, y_sample, z_sample) = self.calc_pixel_positions_with_sample_reference_all();
-        let mut tth = Vec::with_capacity(self.size());
-        for i in 0..self.size() {
-            tth.push(math::f_tth(&x_sample[i], &y_sample[i], &z_sample[i]));
-        }
-        tth
+        let t = self.subpixel_transform();
+        let dim2 = self.dim2;
+        (0..self.size())
+            .into_par_iter()
+            .map(|i| t.tth((i / dim2) as f64 + 0.5, (i % dim2) as f64 + 0.5))
+            .collect()
     }
 
     /// Calculates the two theta angle in radians for given pixel coordinates.
@@ -457,32 +316,23 @@ impl Geometry {
     ///   * `d1` - pixel positions in Y image (|) direction
     ///   * `d2` - pixel positions in X image (_) direction
     pub fn calc_tth(&self, d1: &[f64], d2: &[f64]) -> Vec<f64> {
-        if self.requires_detector_transform() {
-            assert_eq!(d1.len(), d2.len());
-            let t = self.subpixel_transform();
-            return d1.iter().zip(d2).map(|(&r, &c)| t.tth(r, c)).collect();
+        const PAR_THRESHOLD: usize = 1024;
+        assert_eq!(d1.len(), d2.len());
+        let t = self.subpixel_transform();
+        if d1.len() < PAR_THRESHOLD {
+            d1.iter().zip(d2).map(|(&r, &c)| t.tth(r, c)).collect()
+        } else {
+            d1.par_iter().zip(d2).map(|(&r, &c)| t.tth(r, c)).collect()
         }
-        let (d1_cart, d2_cart) = self.calc_pixel_position_det_reference(d1, d2);
-        let (d1_cart_poni, d2_cart_poni) =
-            self.calc_pixel_positions_with_poni_reference(&d1_cart, &d2_cart);
-        let (x_sample, y_sample, z_sample) =
-            self.calc_pixel_positions_with_sample_reference(&d1_cart_poni, &d2_cart_poni);
-
-        x_sample
-            .par_iter()
-            .zip(&y_sample)
-            .zip(&z_sample)
-            .map(|((x, y), z)| math::f_tth(x, y, z))
-            .collect()
     }
 
     /// Calculates the azimuthal angle in radians for each pixel in the detector
     pub fn calc_azimuth_all(&self) -> Vec<f64> {
-        let (x_sample, y_sample, _z_sample) = self.calc_pixel_positions_with_sample_reference_all();
-        x_sample
-            .par_iter()
-            .zip(&y_sample)
-            .map(|(x, y)| math::f_azimuth(x, y))
+        let t = self.subpixel_transform();
+        let dim2 = self.dim2;
+        (0..self.size())
+            .into_par_iter()
+            .map(|i| t.azimuth((i / dim2) as f64 + 0.5, (i % dim2) as f64 + 0.5))
             .collect()
     }
 
@@ -492,60 +342,45 @@ impl Geometry {
     ///   * `d1` - pixel positions in Y image (|) direction
     ///   * `d2` - pixel positions in X image (_) direction
     pub fn calc_azimuth(&self, d1: &[f64], d2: &[f64]) -> Vec<f64> {
-        if self.requires_detector_transform() {
-            assert_eq!(d1.len(), d2.len());
-            let t = self.subpixel_transform();
-            return d1
-                .iter()
+        const PAR_THRESHOLD: usize = 1024;
+        assert_eq!(d1.len(), d2.len());
+        let t = self.subpixel_transform();
+        if d1.len() < PAR_THRESHOLD {
+            d1.iter().zip(d2).map(|(&r, &c)| t.azimuth(r, c)).collect()
+        } else {
+            d1.par_iter()
                 .zip(d2)
-                .map(|(&r, &c)| t.tth_and_azimuth(r, c).1)
-                .collect();
+                .map(|(&r, &c)| t.azimuth(r, c))
+                .collect()
         }
-        let (d1_cart, d2_cart) = self.calc_pixel_position_det_reference(d1, d2);
-        let (d1_cart_poni, d2_cart_poni) =
-            self.calc_pixel_positions_with_poni_reference(&d1_cart, &d2_cart);
-        let (x_sample, y_sample, _z_sample) =
-            self.calc_pixel_positions_with_sample_reference(&d1_cart_poni, &d2_cart_poni);
-
-        x_sample
-            .par_iter()
-            .zip(&y_sample)
-            .map(|(x, y)| math::f_azimuth(x, y))
-            .collect()
     }
 
     /// Calculates two theta and azimuthal angle in radians for each pixel in the detector.
     /// Combined function to reduce overhead for calculating each time the transform into sample reference geometry.
     pub fn calc_tth_and_azimuth(&self, d1: &[f64], d2: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        if self.requires_detector_transform() {
-            assert_eq!(d1.len(), d2.len());
-            let t = self.subpixel_transform();
-            return d1
-                .iter()
-                .zip(d2)
-                .map(|(&r, &c)| t.tth_and_azimuth(r, c))
-                .unzip();
+        const PAR_THRESHOLD: usize = 1024;
+        assert_eq!(d1.len(), d2.len());
+        let t = self.subpixel_transform();
+        let n = d1.len();
+        let mut tth = vec![0.0; n];
+        let mut az = vec![0.0; n];
+        if n < PAR_THRESHOLD {
+            for i in 0..n {
+                let (tt, a) = t.tth_and_azimuth(d1[i], d2[i]);
+                tth[i] = tt;
+                az[i] = a;
+            }
+        } else {
+            tth.par_iter_mut()
+                .zip(az.par_iter_mut())
+                .enumerate()
+                .for_each(|(i, (tt, a))| {
+                    let (t_val, a_val) = t.tth_and_azimuth(d1[i], d2[i]);
+                    *tt = t_val;
+                    *a = a_val;
+                });
         }
-        let (d1_cart, d2_cart) = self.calc_pixel_position_det_reference(d1, d2);
-        let (d1_cart_poni, d2_cart_poni) =
-            self.calc_pixel_positions_with_poni_reference(&d1_cart, &d2_cart);
-        let (x_sample, y_sample, z_sample) =
-            self.calc_pixel_positions_with_sample_reference(&d1_cart_poni, &d2_cart_poni);
-
-        let tth = x_sample
-            .par_iter()
-            .zip(&y_sample)
-            .zip(&z_sample)
-            .map(|((x, y), z)| math::f_tth(x, y, z))
-            .collect();
-
-        let azimuth = x_sample
-            .par_iter()
-            .zip(&y_sample)
-            .map(|(x, y)| math::f_azimuth(x, y))
-            .collect();
-
-        (tth, azimuth)
+        (tth, az)
     }
 
     /// Calculates Solid Angle for each pixel in the detector
@@ -608,12 +443,20 @@ impl Geometry {
                 })
                 .collect();
         }
-        let (d1_cart_poni, d2_cart_poni) = self.calc_pixel_positions_with_poni_reference_all();
-        d1_cart_poni
-            .par_iter()
-            .zip(&d2_cart_poni)
-            .map(|(d1, d2)| math::f_solid_angle(d1, d2, &self.poni.distance))
-            .collect::<Vec<f64>>()
+        let dim2 = self.dim2;
+        let pixel1 = self.poni.pixel1;
+        let pixel2 = self.poni.pixel2;
+        let poni1 = self.poni.poni1;
+        let poni2 = self.poni.poni2;
+        let distance = self.poni.distance;
+        (0..self.size())
+            .into_par_iter()
+            .map(|i| {
+                let d1 = ((i / dim2) as f64 + 0.5) * pixel1 - poni1;
+                let d2 = ((i % dim2) as f64 + 0.5) * pixel2 - poni2;
+                math::f_solid_angle(&d1, &d2, &distance)
+            })
+            .collect()
     }
 
     /// Calculates polarization for each pixel in the detector
@@ -623,15 +466,12 @@ impl Geometry {
     ///  * `tth` - two theta array in radians
     ///  * `azimuth` - azimuth array in radians
     pub fn calc_polarization(&self, factor: f64, tth: &[f64], azimuth: &[f64]) -> Vec<f64> {
-        let cos2_tth = tth
-            .par_iter()
-            .map(|x| x.cos().powi(2))
-            .collect::<Vec<f64>>();
-
-        cos2_tth
-            .par_iter()
+        tth.par_iter()
             .zip(azimuth)
-            .map(|(cos2_tth, azimuth)| math::f_polarization(&factor, cos2_tth, azimuth))
+            .map(|(&t, az)| {
+                let cos2_tth = t.cos().powi(2);
+                math::f_polarization(&factor, &cos2_tth, az)
+            })
             .collect()
     }
 }
@@ -740,7 +580,13 @@ mod tests {
         poni.pixel1 = pixel1;
         poni.pixel2 = pixel2;
         let geometry = Geometry::new(DIM1, DIM2, poni);
-        let (d1_cart, d2_cart) = geometry.calc_pixel_position_det_reference_all();
+        let (d1_cart, d2_cart): (Vec<f64>, Vec<f64>) = (0..DIM1)
+            .flat_map(|i| (0..DIM2).map(move |j| (i as f64 + 0.5, j as f64 + 0.5)))
+            .map(|(r, c)| {
+                let [_, y, x] = geometry.detector_position(r, c);
+                (y, x)
+            })
+            .unzip();
 
         util::save_vec("d1_cart.txt", &d1_cart);
         util::save_vec("d2_cart.txt", &d2_cart);
@@ -760,7 +606,13 @@ mod tests {
         poni.poni1 = 0.032;
         poni.poni2 = 0.034;
         let geometry = Geometry::new(DIM1, DIM2, poni);
-        let (d1_cart_poni, d2_cart_poni) = geometry.calc_pixel_positions_with_poni_reference_all();
+        let (d1_cart_poni, d2_cart_poni): (Vec<f64>, Vec<f64>) = (0..DIM1)
+            .flat_map(|i| (0..DIM2).map(move |j| (i as f64 + 0.5, j as f64 + 0.5)))
+            .map(|(r, c)| {
+                let [_, y, x] = geometry.detector_position(r, c);
+                (y - geometry.poni.poni1, x - geometry.poni.poni2)
+            })
+            .unzip();
         assert_eq!(d1_cart_poni.len(), SIZE);
         assert_eq!(d2_cart_poni.len(), SIZE);
         assert_eq!(d1_cart_poni[0], -0.0319);
@@ -790,7 +642,18 @@ mod tests {
     fn calc_pixel_positions_with_sample_reference() {
         let poni = Poni::load("test_data/v1.poni").unwrap();
         let geometry = Geometry::new(DIM1, DIM2, poni);
-        let (x, y, z) = geometry.calc_pixel_positions_with_sample_reference_all();
+        let t = geometry.subpixel_transform();
+        let mut x = Vec::with_capacity(SIZE);
+        let mut y = Vec::with_capacity(SIZE);
+        let mut z = Vec::with_capacity(SIZE);
+        for i in 0..DIM1 {
+            for j in 0..DIM2 {
+                let (px, py, pz) = t.position(i as f64 + 0.5, j as f64 + 0.5);
+                x.push(px);
+                y.push(py);
+                z.push(pz);
+            }
+        }
 
         util::save_vec("x.txt", &x);
         util::save_vec("y.txt", &y);

@@ -592,6 +592,65 @@ impl fmt::Display for DistortionError {
 
 impl std::error::Error for DistortionError {}
 
+/// Projects an out-of-plane shift `dz` (metres) into an equivalent in-plane
+/// pixel shift `(dz_d1, dz_d2)` along the local `∇2θ` gradient.
+fn dz_pixel_shift(
+    poni: &Poni,
+    tc: &TrigonometricConstants,
+    d1: f64,
+    d2: f64,
+    dz: f64,
+) -> Option<(f64, f64)> {
+    if !dz.is_finite() {
+        return None;
+    }
+    let shift = if dz.abs() > 0.0 {
+        let (g1, g2, gz) = tth_sensitivities(poni, tc, d1, d2);
+        let g2_norm = g1 * g1 + g2 * g2;
+        if g2_norm.is_finite() && g2_norm > 1e-24 {
+            let s = (gz * dz) / g2_norm;
+            (s * g1, s * g2)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+    (shift.0.is_finite() && shift.1.is_finite()).then_some(shift)
+}
+
+/// Solves a 2D fixed-point pixel inversion via up to 8 damped iterations,
+/// verifying final residual (`<= 0.25 px`) and total shift (`<= max_shift_px`).
+///
+/// `eval` returns `((step1, step2), (res1, res2))`, where `(step1, step2)` is
+/// the fixed-point update delta and `(res1, res2)` is the final forward-check
+/// residual vector (kept separate so floating-point summation order matches the
+/// original evaluators bit-for-bit).
+fn solve_damped_fixed_point(
+    (d1_init, d2_init): (f64, f64),
+    max_shift_px: f64,
+    eval: impl Fn(f64, f64) -> Option<((f64, f64), (f64, f64))>,
+) -> Option<(f64, f64)> {
+    const DAMP: f64 = 0.7;
+    let mut d1 = d1_init;
+    let mut d2 = d2_init;
+    for _ in 0..8 {
+        let ((err1, err2), _) = eval(d1, d2)?;
+        d1 += DAMP * err1;
+        d2 += DAMP * err2;
+        if err1.hypot(err2) < 1e-3 {
+            break;
+        }
+    }
+    let (_, (res1, res2)) = eval(d1, d2)?;
+    let residual = res1.hypot(res2);
+    let shift = (d1 - d1_init).hypot(d2 - d2_init);
+    if residual > 0.25 || shift > max_shift_px {
+        return None;
+    }
+    Some((d1, d2))
+}
+
 /// Invert a [`DistortionField`] at an ideal undistorted pixel coordinate
 /// `(d1_ideal, d2_ideal)` via damped fixed-point iterations, returning the
 /// observed detector pixel `(d1, d2)` where the distorted ring physically lands.
@@ -607,60 +666,16 @@ pub(crate) fn invert_distortion_pixel(
     d2_ideal: f64,
     max_shift_px: f64,
 ) -> Option<(f64, f64)> {
-    const DAMP: f64 = 0.7;
-    let mut d1 = d1_ideal;
-    let mut d2 = d2_ideal;
-    for _ in 0..8 {
+    solve_damped_fixed_point((d1_ideal, d2_ideal), max_shift_px, |d1, d2| {
         let (dd1, dd2) = field.displacement_px(d1, d2);
-        let dz = field.dz_m(d1, d2);
-        let (dz_d1, dz_d2) = if dz.abs() > 0.0 {
-            let (g1, g2, gz) = tth_sensitivities(poni, tc, d1, d2);
-            let g2_norm = g1 * g1 + g2 * g2;
-            if g2_norm.is_finite() && g2_norm > 1e-24 {
-                let s = (gz * dz) / g2_norm;
-                (s * g1, s * g2)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
-        if !dd1.is_finite() || !dd2.is_finite() || !dz_d1.is_finite() || !dz_d2.is_finite() {
+        if !dd1.is_finite() || !dd2.is_finite() {
             return None;
         }
-        let target_d1 = d1_ideal - dd1 - dz_d1;
-        let target_d2 = d2_ideal - dd2 - dz_d2;
-        let err = (target_d1 - d1).hypot(target_d2 - d2);
-        d1 += DAMP * (target_d1 - d1);
-        d2 += DAMP * (target_d2 - d2);
-        if err < 1e-3 {
-            break;
-        }
-    }
-    // Verify convergence and bound total shift against runaway extrapolation.
-    let (dd1, dd2) = field.displacement_px(d1, d2);
-    let dz = field.dz_m(d1, d2);
-    let (dz_d1, dz_d2) = if dz.abs() > 0.0 {
-        let (g1, g2, gz) = tth_sensitivities(poni, tc, d1, d2);
-        let g2_norm = g1 * g1 + g2 * g2;
-        if g2_norm.is_finite() && g2_norm > 1e-24 {
-            let s = (gz * dz) / g2_norm;
-            (s * g1, s * g2)
-        } else {
-            (0.0, 0.0)
-        }
-    } else {
-        (0.0, 0.0)
-    };
-    if !dd1.is_finite() || !dd2.is_finite() || !dz_d1.is_finite() || !dz_d2.is_finite() {
-        return None;
-    }
-    let residual = (d1 + dd1 + dz_d1 - d1_ideal).hypot(d2 + dd2 + dz_d2 - d2_ideal);
-    let shift = (d1 - d1_ideal).hypot(d2 - d2_ideal);
-    if residual > 0.25 || shift > max_shift_px {
-        return None;
-    }
-    Some((d1, d2))
+        let (dz_d1, dz_d2) = dz_pixel_shift(poni, tc, d1, d2, field.dz_m(d1, d2))?;
+        let step = (d1_ideal - dd1 - dz_d1 - d1, d2_ideal - dd2 - dz_d2 - d2);
+        let res = (d1 + dd1 + dz_d1 - d1_ideal, d2 + dd2 + dz_d2 - d2_ideal);
+        Some((step, res))
+    })
 }
 
 /// Invert a physical [`Detector`] mapping (`.spline`, `PixelMap::Corners`,
@@ -684,7 +699,6 @@ pub(crate) fn invert_detector_pixel(
     d2_ideal: f64,
     max_shift_px: f64,
 ) -> Option<(f64, f64)> {
-    const DAMP: f64 = 0.7;
     let op = det.position_transform();
     let [base_p1, base_p2] = det.base_effective_pixels([dim1, dim2]);
     let inv_base_p1 = 1.0 / base_p1;
@@ -697,10 +711,6 @@ pub(crate) fn invert_detector_pixel(
         slow_ideal * inv_base_p1,
         fast_ideal * inv_base_p2,
     );
-    let d1_init = r_init - 0.5;
-    let d2_init = c_init - 0.5;
-    let mut d1 = d1_init;
-    let mut d2 = d2_init;
     let poni_base = Poni {
         pixel1: base_p1,
         pixel2: base_p2,
@@ -714,49 +724,19 @@ pub(crate) fn invert_detector_pixel(
         wavelength: poni.wavelength,
     };
 
-    let step_residual = |r: f64, c: f64| -> Option<(f64, f64)> {
+    solve_damped_fixed_point((r_init - 0.5, c_init - 0.5), max_shift_px, |r, c| {
         let pos = det.position([dim1, dim2], r + 0.5, c + 0.5);
         if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
             return None;
         }
-        let dz = pos[0];
-        let (dz_b1, dz_b2) = if dz.abs() > 0.0 {
-            let r_eff = pos[1] * inv_base_p1 - 0.5;
-            let c_eff = pos[2] * inv_base_p2 - 0.5;
-            let (g1, g2, gz) = tth_sensitivities(&poni_base, tc, r_eff, c_eff);
-            let g2_norm = g1 * g1 + g2 * g2;
-            if g2_norm.is_finite() && g2_norm > 1e-24 {
-                let s = (gz * dz) / g2_norm;
-                (s * g1, s * g2)
-            } else {
-                (0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0)
-        };
-        if !dz_b1.is_finite() || !dz_b2.is_finite() {
-            return None;
-        }
+        let r_eff = pos[1] * inv_base_p1 - 0.5;
+        let c_eff = pos[2] * inv_base_p2 - 0.5;
+        let (dz_b1, dz_b2) = dz_pixel_shift(&poni_base, tc, r_eff, c_eff, pos[0])?;
         let eb1 = (slow_ideal - pos[1]) * inv_base_p1 - dz_b1;
         let eb2 = (fast_ideal - pos[2]) * inv_base_p2 - dz_b2;
-        Some(forward_delta(op, eb1, eb2))
-    };
-
-    for _ in 0..8 {
-        let (err1, err2) = step_residual(d1, d2)?;
-        d1 += DAMP * err1;
-        d2 += DAMP * err2;
-        if err1.hypot(err2) < 1e-3 {
-            break;
-        }
-    }
-    let (err1, err2) = step_residual(d1, d2)?;
-    let residual = err1.hypot(err2);
-    let shift = (d1 - d1_init).hypot(d2 - d2_init);
-    if residual > 0.25 || shift > max_shift_px {
-        return None;
-    }
-    Some((d1, d2))
+        let err = forward_delta(op, eb1, eb2);
+        Some((err, err))
+    })
 }
 
 /// One 2D diffraction image exposure for [`estimate_distortion_image_multi`].
@@ -2202,6 +2182,42 @@ fn fit_per_module(
 
 // ---------- Huber IRLS & Cholesky SPD linear solvers ----------
 
+fn solve_huber_irls(
+    n: usize,
+    step_tol: f64,
+    mut assemble: impl FnMut(usize, &[f64], &mut [f64], &mut [f64]),
+) -> Result<Vec<f64>, DistortionError> {
+    let mut x = vec![0.0_f64; n];
+    let mut h = vec![0.0_f64; n * n];
+    let mut g = vec![0.0_f64; n];
+
+    for iter in 0..10 {
+        assemble(iter, &x, &mut h, &mut g);
+        solve_spd(&mut h, &mut g, n)?;
+        let step = g
+            .iter()
+            .zip(x.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        x.copy_from_slice(&g);
+        if iter >= 2 && step < step_tol {
+            break;
+        }
+    }
+    Ok(x)
+}
+
+#[inline]
+fn huber_weight(iter: usize, y: f64, pred: f64, huber_c: f64) -> f64 {
+    if iter == 0 {
+        1.0
+    } else {
+        let r = (y - pred).abs();
+        if r <= huber_c { 1.0 } else { huber_c / r }
+    }
+}
+
 fn solve_huber_irls_dense(
     rows: &[Vec<f64>],
     rhs: &[f64],
@@ -2210,27 +2226,23 @@ fn solve_huber_irls_dense(
     huber_c: f64,
 ) -> Result<Vec<f64>, DistortionError> {
     let n = diag_reg.len();
-    let mut x = vec![0.0_f64; n];
-    let mut h = vec![0.0_f64; n * n];
-    let mut g = vec![0.0_f64; n];
-
-    for iter in 0..10 {
-        h.fill(0.0);
-        g.fill(0.0);
+    solve_huber_irls(n, 1e-8, |iter, x, h, g| {
         if let Some(p) = extra_penalty {
             h.copy_from_slice(p);
+        } else {
+            h.fill(0.0);
         }
+        g.fill(0.0);
         for i in 0..n {
             h[i * n + i] += diag_reg[i];
         }
         for (row, &y) in rows.iter().zip(rhs.iter()) {
-            let w = if iter == 0 {
-                1.0
+            let pred: f64 = if iter == 0 {
+                0.0
             } else {
-                let pred: f64 = row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-                let r = (y - pred).abs();
-                if r <= huber_c { 1.0 } else { huber_c / r }
+                row.iter().zip(x.iter()).map(|(a, b)| a * b).sum()
             };
+            let w = huber_weight(iter, y, pred, huber_c);
             for i in 0..n {
                 let wi = w * row[i];
                 g[i] += wi * y;
@@ -2240,19 +2252,7 @@ fn solve_huber_irls_dense(
                 }
             }
         }
-        solve_spd(&mut h, &mut g, n)?;
-        let step = g
-            .iter()
-            .zip(x.iter())
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            .sqrt();
-        x.copy_from_slice(&g);
-        if iter >= 2 && step < 1e-8 {
-            break;
-        }
-    }
-    Ok(x)
+    })
 }
 
 fn solve_huber_irls_sparse(
@@ -2262,21 +2262,16 @@ fn solve_huber_irls_sparse(
     penalty: &[f64],
     huber_c: f64,
 ) -> Result<Vec<f64>, DistortionError> {
-    let mut x = vec![0.0_f64; n];
-    let mut h = vec![0.0_f64; n * n];
-    let mut g = vec![0.0_f64; n];
-
-    for iter in 0..10 {
+    solve_huber_irls(n, 1e-7, |iter, x, h, g| {
         h.copy_from_slice(penalty);
         g.fill(0.0);
         for (row, &y) in rows.iter().zip(rhs.iter()) {
-            let w = if iter == 0 {
-                1.0
+            let pred: f64 = if iter == 0 {
+                0.0
             } else {
-                let pred: f64 = row.iter().map(|&(idx, a)| a * x[idx]).sum();
-                let r = (y - pred).abs();
-                if r <= huber_c { 1.0 } else { huber_c / r }
+                row.iter().map(|&(idx, a)| a * x[idx]).sum()
             };
+            let w = huber_weight(iter, y, pred, huber_c);
             for &(i, ai) in row {
                 let wi = w * ai;
                 g[i] += wi * y;
@@ -2288,19 +2283,7 @@ fn solve_huber_irls_sparse(
                 }
             }
         }
-        solve_spd(&mut h, &mut g, n)?;
-        let step = g
-            .iter()
-            .zip(x.iter())
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            .sqrt();
-        x.copy_from_slice(&g);
-        if iter >= 2 && step < 1e-7 {
-            break;
-        }
-    }
-    Ok(x)
+    })
 }
 
 /// In-place Cholesky decomposition `A = L Lᵀ` and solve `A x = b` (overwriting `b` with `x`).
@@ -3559,5 +3542,25 @@ mod tests {
                 off.rot_rad.to_degrees()
             );
         }
+    }
+
+    #[test]
+    fn dz_pixel_shift_rejects_non_finite_dz() {
+        let poni = Poni {
+            distance: 0.2,
+            poni1: 0.05,
+            poni2: 0.05,
+            pixel1: 1e-4,
+            pixel2: 1e-4,
+            wavelength: 1e-10,
+            ..Default::default()
+        };
+        let tc = TrigonometricConstants::new(&poni);
+        assert!(dz_pixel_shift(&poni, &tc, 600.0, 600.0, f64::NAN).is_none());
+        assert!(dz_pixel_shift(&poni, &tc, 600.0, 600.0, f64::INFINITY).is_none());
+        assert_eq!(
+            dz_pixel_shift(&poni, &tc, 600.0, 600.0, 0.0),
+            Some((0.0, 0.0))
+        );
     }
 }

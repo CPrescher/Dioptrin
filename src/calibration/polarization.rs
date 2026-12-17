@@ -48,6 +48,7 @@ use crate::geometry::math::{
 use crate::poni::Poni;
 
 use super::calibrant::Calibrant;
+use super::image_auto::pixel_p123;
 
 /// Which image signal to fit for `rot3` polarization calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -262,7 +263,7 @@ fn is_eiger_u32_sentinel(v: f64) -> bool {
 
 /// Detect clipped saturation plateaus (12-bit, 14-bit `16_383`, 16-bit `65_535`,
 /// 20-bit Pilatus `1_048_575`, etc.) via adjacent equal-ceiling pixel pairs,
-/// matching `build_valid_mask` in `image_auto.rs`. Returns `f64::INFINITY` when
+/// matching `build_valid_mask` in `image_auto/preprocess.rs`. Returns `f64::INFINITY` when
 /// no plateau is detected.
 fn detect_saturation_ceiling(
     image: &[f64],
@@ -531,28 +532,68 @@ pub fn calibrate_rot3_polarization(
 }
 
 #[inline]
-fn pixel_p123(
-    det: Option<&Detector>,
-    dim1: usize,
-    dim2: usize,
-    poni0: &Poni,
-    r: usize,
-    c: usize,
-) -> (f64, f64, f64) {
-    if let Some(d) = det {
-        let pos = d.position([dim1, dim2], r as f64 + 0.5, c as f64 + 0.5);
-        (
-            pos[1] - poni0.poni1,
-            pos[2] - poni0.poni2,
-            poni0.distance + pos[0],
-        )
-    } else {
-        (
-            (r as f64 + 0.5) * poni0.pixel1 - poni0.poni1,
-            (c as f64 + 0.5) * poni0.pixel2 - poni0.poni2,
-            poni0.distance,
-        )
+fn is_bad_pixel(
+    v: f64,
+    masked: bool,
+    mask_negative: bool,
+    sat_thresh: f64,
+    reject_negative: bool,
+) -> bool {
+    masked
+        || !v.is_finite()
+        || (reject_negative && v < 0.0)
+        || (mask_negative && v <= 0.0)
+        || is_eiger_u32_sentinel(v)
+        || v >= sat_thresh
+}
+
+#[inline]
+fn az_bin(az0: f64, inv_bin_w: f64, n_az: usize) -> usize {
+    (((az0 + PI) * inv_bin_w).floor() as isize).rem_euclid(n_az as isize) as usize
+}
+
+#[inline]
+fn is_in_ring_exclusion(ring_exclusions: &[(f64, f64)], tth: f64) -> bool {
+    if ring_exclusions.is_empty() {
+        return false;
     }
+    let pos = ring_exclusions.partition_point(|&(rt, _)| rt < tth);
+    let lo = pos.saturating_sub(1);
+    let hi = (pos + 1).min(ring_exclusions.len());
+    ring_exclusions[lo..hi]
+        .iter()
+        .any(|&(rt, hw)| (tth - rt).abs() <= hw)
+}
+
+fn finalize_ring_samples(
+    mut samples: Vec<RingAzSample>,
+    alpha: f64,
+    min_samples: usize,
+    min_noise: f64,
+    scale_inv_sa: bool,
+) -> Option<RingAzData> {
+    if samples.len() < min_samples {
+        return None;
+    }
+    let mut vals: Vec<f64> = samples.iter().map(|s| s.y).collect();
+    let med = median_of(&mut vals);
+    if !med.is_finite() || med <= 0.0 {
+        return None;
+    }
+    for s in &mut samples {
+        s.y /= med;
+        if scale_inv_sa {
+            s.inv_sa_norm /= med;
+        }
+    }
+    let mut devs: Vec<f64> = samples.iter().map(|s| (s.y - 1.0).abs()).collect();
+    let mad = 1.4826 * median_of(&mut devs);
+    let est_noise = (mad - 0.5 * alpha.abs()).clamp(min_noise, 0.50);
+    Some(RingAzData {
+        alpha,
+        sigma_rel: est_noise,
+        samples,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,13 +688,15 @@ fn fit_rings(
                 for c in 0..dim2 {
                     let idx = row_off + c;
                     let v = image[idx];
-                    let is_bad = mask.is_some_and(|m| m[idx])
-                        || !v.is_finite()
-                        || (mask_negative && v <= 0.0)
-                        || is_eiger_u32_sentinel(v)
-                        || v >= sat_thresh;
+                    let is_bad = is_bad_pixel(
+                        v,
+                        mask.is_some_and(|m| m[idx]),
+                        mask_negative,
+                        sat_thresh,
+                        false,
+                    );
 
-                    let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, r, c);
+                    let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, r as f64, c as f64);
                     let x1 = f_x1(&p1, &p2, &p3, &tc);
                     let x2 = f_x2(&p1, &p2, &p3, &tc);
                     let x3 = f_x3(&p1, &p2, &p3, &tc);
@@ -676,8 +719,7 @@ fn fit_rings(
                     }
                     if let Some((rk, is_ring)) = matched {
                         let az0 = f_azimuth(&x1, &x2);
-                        let b = (((az0 + PI) * inv_bin_w).floor() as isize)
-                            .rem_euclid(n_az as isize) as usize;
+                        let b = az_bin(az0, inv_bin_w, n_az);
                         let bin = &mut local[rk * n_az + b];
                         if is_ring {
                             if is_bad {
@@ -735,25 +777,15 @@ fn fit_rings(
                 y: excess / mean_sa,
             });
         }
-        if samples.len() < options.min_samples_per_ring {
-            continue;
-        }
-        let mut vals: Vec<f64> = samples.iter().map(|s| s.y).collect();
-        let med = median_of(&mut vals);
-        if !med.is_finite() || med <= 0.0 {
-            continue;
-        }
-        for s in &mut samples {
-            s.y /= med;
-        }
-        let mut devs: Vec<f64> = samples.iter().map(|s| (s.y - 1.0).abs()).collect();
-        let mad = 1.4826 * median_of(&mut devs);
-        let est_noise = (mad - 0.5 * ring.alpha.abs()).clamp(0.015, 0.50);
-        ring_data.push(RingAzData {
-            alpha: ring.alpha,
-            sigma_rel: est_noise,
+        if let Some(data) = finalize_ring_samples(
             samples,
-        });
+            ring.alpha,
+            options.min_samples_per_ring,
+            0.015,
+            false,
+        ) {
+            ring_data.push(data);
+        }
     }
 
     solve_polarization_irls(
@@ -790,7 +822,7 @@ fn fit_diffuse(
     let c_step = (dim2 / 64).max(1);
     for r in (0..dim1).step_by(r_step).chain(std::iter::once(dim1 - 1)) {
         for c in (0..dim2).step_by(c_step).chain(std::iter::once(dim2 - 1)) {
-            let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, r, c);
+            let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, r as f64, c as f64);
             let x1 = f_x1(&p1, &p2, &p3, &tc);
             let x2 = f_x2(&p1, &p2, &p3, &tc);
             let x3 = f_x3(&p1, &p2, &p3, &tc);
@@ -853,38 +885,23 @@ fn fit_diffuse(
             // In diffuse mode, always skip negative sentinel gaps (e.g. Pilatus
             // -1/-2 even at low count rates), zero dead corners on positive-
             // pedestal detectors, Eiger u32::MAX gaps, and saturated plateaus.
-            if !mask.is_some_and(|m| m[idx])
-                && v.is_finite()
-                && v >= 0.0
-                && !(mask_negative && v <= 0.0)
-                && !is_eiger_u32_sentinel(v)
-                && v < sat_thresh
-            {
-                let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, sr, sc);
+            if !is_bad_pixel(
+                v,
+                mask.is_some_and(|m| m[idx]),
+                mask_negative,
+                sat_thresh,
+                true,
+            ) {
+                let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, sr as f64, sc as f64);
                 let x1 = f_x1(&p1, &p2, &p3, &tc);
                 let x2 = f_x2(&p1, &p2, &p3, &tc);
                 let x3 = f_x3(&p1, &p2, &p3, &tc);
                 let tth = f_tth(&x1, &x2, &x3);
-                if tth >= tth_min && tth < tth_max {
-                    let mut in_ring = false;
-                    if !ring_exclusions.is_empty() {
-                        let pos = ring_exclusions.partition_point(|&(rt, _)| rt < tth);
-                        let lo = pos.saturating_sub(1);
-                        let hi = (pos + 1).min(ring_exclusions.len());
-                        for &(rt, hw) in &ring_exclusions[lo..hi] {
-                            if (tth - rt).abs() <= hw {
-                                in_ring = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !in_ring {
-                        let sa = f_solid_angle(&p1, &p2, &p3);
-                        if sa > 0.0 {
-                            let b_rad =
-                                (((tth - tth_min) / band_w).floor() as usize).min(N_BANDS - 1);
-                            band_samples[b_rad].push(v / sa);
-                        }
+                if tth >= tth_min && tth < tth_max && !is_in_ring_exclusion(&ring_exclusions, tth) {
+                    let sa = f_solid_angle(&p1, &p2, &p3);
+                    if sa > 0.0 {
+                        let b_rad = (((tth - tth_min) / band_w).floor() as usize).min(N_BANDS - 1);
+                        band_samples[b_rad].push(v / sa);
                     }
                 }
             }
@@ -923,37 +940,25 @@ fn fit_diffuse(
                 for c in 0..dim2 {
                     let idx = row_off + c;
                     let v = image[idx];
-                    if mask.is_some_and(|m| m[idx])
-                        || !v.is_finite()
-                        || v < 0.0
-                        || (mask_negative && v <= 0.0)
-                        || is_eiger_u32_sentinel(v)
-                        || v >= sat_thresh
-                    {
+                    if is_bad_pixel(
+                        v,
+                        mask.is_some_and(|m| m[idx]),
+                        mask_negative,
+                        sat_thresh,
+                        true,
+                    ) {
                         continue;
                     }
-                    let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, r, c);
+                    let (p1, p2, p3) = pixel_p123(det_ref, dim1, dim2, &poni0, r as f64, c as f64);
                     let x1 = f_x1(&p1, &p2, &p3, &tc);
                     let x2 = f_x2(&p1, &p2, &p3, &tc);
                     let x3 = f_x3(&p1, &p2, &p3, &tc);
                     let tth = f_tth(&x1, &x2, &x3);
-                    if tth < tth_min || tth >= tth_max {
+                    if tth < tth_min
+                        || tth >= tth_max
+                        || is_in_ring_exclusion(&ring_exclusions, tth)
+                    {
                         continue;
-                    }
-                    if !ring_exclusions.is_empty() {
-                        let pos = ring_exclusions.partition_point(|&(rt, _)| rt < tth);
-                        let lo = pos.saturating_sub(1);
-                        let hi = (pos + 1).min(ring_exclusions.len());
-                        let mut in_ring = false;
-                        for &(rt, hw) in &ring_exclusions[lo..hi] {
-                            if (tth - rt).abs() <= hw {
-                                in_ring = true;
-                                break;
-                            }
-                        }
-                        if in_ring {
-                            continue;
-                        }
                     }
                     let sa = f_solid_angle(&p1, &p2, &p3);
                     if sa <= 0.0 {
@@ -965,8 +970,7 @@ fn fit_diffuse(
                         continue;
                     }
                     let az0 = f_azimuth(&x1, &x2);
-                    let b_az =
-                        (((az0 + PI) * inv_az).floor() as isize).rem_euclid(n_az as isize) as usize;
+                    let b_az = az_bin(az0, inv_az, n_az);
                     let cell = &mut local_cells[b_rad * n_az + b_az];
                     cell.val_sum += val_corr;
                     cell.inv_sa_sum += 1.0 / sa;
@@ -1030,26 +1034,11 @@ fn fit_diffuse(
                 y,
             });
         }
-        if samples.len() < options.min_samples_per_ring {
-            continue;
+        if let Some(data) =
+            finalize_ring_samples(samples, alpha, options.min_samples_per_ring, 0.005, true)
+        {
+            band_data.push(data);
         }
-        let mut vals: Vec<f64> = samples.iter().map(|s| s.y).collect();
-        let med = median_of(&mut vals);
-        if !med.is_finite() || med <= 0.0 {
-            continue;
-        }
-        for s in &mut samples {
-            s.y /= med;
-            s.inv_sa_norm /= med;
-        }
-        let mut devs: Vec<f64> = samples.iter().map(|s| (s.y - 1.0).abs()).collect();
-        let mad = 1.4826 * median_of(&mut devs);
-        let est_noise = (mad - 0.5 * alpha.abs()).clamp(0.005, 0.50);
-        band_data.push(RingAzData {
-            alpha,
-            sigma_rel: est_noise,
-            samples,
-        });
     }
 
     solve_polarization_irls(
