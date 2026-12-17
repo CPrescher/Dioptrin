@@ -1034,7 +1034,8 @@ impl Integrator {
     /// 1. `n_points` is 0 or above `i32::MAX`, a side of `shape` is 0, the
     ///    frame has more than `u32::MAX` pixels, or `max_batch_bytes` is 0:
     ///    [`CudaError::InvalidInput`].
-    /// 2. The mask mode is not [`MaskMode::Fixed`]: [`CudaError::Unsupported`].
+    /// 2. The mask mode is not [`MaskMode::Fixed`](super::MaskMode::Fixed):
+    ///    [`CudaError::Unsupported`].
     /// 3. The method is not counting, pixel_split, pyfai_full or supersampled:
     ///    [`CudaError::Unsupported`].
     /// 4. `shape` does not match the mask or the attached detector:
