@@ -1,10 +1,10 @@
 //! Shared Python helpers for the CUDA and Metal plan bindings.
-use numpy::{PyArray3, PyArrayMethods};
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 
+pub(super) use super::utils::alloc_2d_stack_output;
 use crate::integration::Bslz4Dtype;
 
 /// Backend-specific Python exception contract for BSLZ4 chunk parsing.
@@ -88,45 +88,4 @@ pub(super) fn collect_bslz4_chunks<'py>(
         out.push(Bslz4Chunk::Owned(owned));
     }
     Ok(out)
-}
-
-/// Allocates zero-initialized `(n_frames, n_az, n_rad)` float64 NumPy output
-/// array(s), invokes `fill` with contiguous mutable slices, and returns either
-/// `intensity` or `(intensity, errors)` as a Python object.
-pub(super) fn alloc_2d_stack_output(
-    py: Python<'_>,
-    n_frames: usize,
-    n_az: usize,
-    n_rad: usize,
-    errors: bool,
-    fill: impl FnOnce(&mut [f64], Option<&mut [f64]>) -> PyResult<()>,
-) -> PyResult<Py<PyAny>> {
-    let intensity = PyArray3::<f64>::zeros(py, [n_frames, n_az, n_rad], false);
-    if errors {
-        let err_arr = PyArray3::<f64>::zeros(py, [n_frames, n_az, n_rad], false);
-        {
-            let mut i_rw = intensity.readwrite();
-            let mut e_rw = err_arr.readwrite();
-            let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-            })?;
-            let e_slice = e_rw.as_slice_mut().map_err(|e| {
-                PyRuntimeError::new_err(format!("errors output not contiguous: {e}"))
-            })?;
-            fill(i_slice, Some(e_slice))?;
-        }
-        Ok((intensity.unbind(), err_arr.unbind())
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
-    } else {
-        {
-            let mut i_rw = intensity.readwrite();
-            let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-            })?;
-            fill(i_slice, None)?;
-        }
-        Ok(intensity.unbind().into_any())
-    }
 }
