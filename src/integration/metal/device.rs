@@ -462,7 +462,21 @@ pub(crate) struct SharedBytes {
 
 impl SharedBytes {
     pub(crate) fn new(device: Arc<Device>, bytes: usize) -> Result<Self, MetalError> {
-        let padded = bytes.max(16).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        if bytes > isize::MAX as usize {
+            return Err(MetalError::InvalidInput(format!(
+                "shared buffer size {bytes} exceeds isize::MAX"
+            )));
+        }
+        let padded = bytes
+            .max(16)
+            .div_ceil(PAGE_SIZE)
+            .checked_mul(PAGE_SIZE)
+            .filter(|&p| p <= isize::MAX as usize)
+            .ok_or_else(|| {
+                MetalError::InvalidInput(format!(
+                    "shared buffer size {bytes} overflows page alignment"
+                ))
+            })?;
         let raw = device.alloc_shared_buffer(padded)?;
         let base_ptr = raw.contents().as_ptr() as usize;
         let buf = Arc::new(raw);

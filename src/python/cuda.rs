@@ -8,8 +8,8 @@ use std::ffi::c_int;
 use std::sync::Mutex;
 
 use numpy::{
-    Element, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
-    PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
+    Element, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3,
+    PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -17,11 +17,11 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use super::gpu;
+use super::gpu::{self, GpuPixelDtype as Pixel};
 use super::results::PyIntegrationResult;
 use crate::integration::{
-    Cuda1dOptions, Cuda1dPlan, Cuda2dPlan, CudaError, CudaPinnedBytes, CudaPrecision, Integrator,
-    cuda_info,
+    Cuda1dOptions, Cuda1dPlan, Cuda2dPlan, CudaError, CudaPinnedBytes, CudaPixel, CudaPrecision,
+    Integrator, cuda_info,
 };
 
 create_exception!(
@@ -134,38 +134,6 @@ pub fn cuda_info_py(py: Python<'_>, device: usize) -> PyResult<Bound<'_, PyDict>
     Ok(dict)
 }
 
-/// Pixel type of one input array.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pixel {
-    U16,
-    U32,
-    I32,
-    F32,
-    F64,
-}
-
-impl Pixel {
-    fn name(self) -> &'static str {
-        match self {
-            Self::U16 => "uint16",
-            Self::U32 => "uint32",
-            Self::I32 => "int32",
-            Self::F32 => "float32",
-            Self::F64 => "float64",
-        }
-    }
-
-    fn itemsize(self) -> usize {
-        match self {
-            Self::U16 => size_of::<u16>(),
-            Self::U32 => size_of::<u32>(),
-            Self::I32 => size_of::<i32>(),
-            Self::F32 => size_of::<f32>(),
-            Self::F64 => size_of::<f64>(),
-        }
-    }
-}
-
 /// Owns a CUDA page-locked host allocation exposed to NumPy via the CPython
 /// buffer protocol so `np.frombuffer(owner, dtype=...).reshape(...)` yields a
 /// standard writable NumPy array whose `.base` keeps the allocation alive.
@@ -236,21 +204,11 @@ fn pixel_type<'a, 'py>(
         ))
     })?;
     let dtype = array.dtype();
-    let pixel = if dtype.is_equiv_to(&numpy::dtype::<f64>(py)) {
-        Pixel::F64
-    } else if dtype.is_equiv_to(&numpy::dtype::<f32>(py)) {
-        Pixel::F32
-    } else if dtype.is_equiv_to(&numpy::dtype::<u16>(py)) {
-        Pixel::U16
-    } else if dtype.is_equiv_to(&numpy::dtype::<u32>(py)) {
-        Pixel::U32
-    } else if dtype.is_equiv_to(&numpy::dtype::<i32>(py)) {
-        Pixel::I32
-    } else {
-        return Err(PyTypeError::new_err(format!(
+    let pixel = Pixel::from_descr(py, &dtype).ok_or_else(|| {
+        PyTypeError::new_err(format!(
             "{what} must have dtype float64, float32, uint16, uint32 or int32, got dtype {dtype}"
-        )));
-    };
+        ))
+    })?;
     Ok((array, pixel))
 }
 
@@ -520,6 +478,56 @@ macro_rules! dispatch_arrays {
     };
 }
 
+trait CudaPlanDispatch: Sync {
+    type Output: Into<PyIntegrationResult> + Send;
+    fn call_frames<P: CudaPixel>(
+        &self,
+        frames: &[&[P]],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, CudaError>;
+    fn call_stack<P: CudaPixel>(
+        &self,
+        stack: &[P],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, CudaError>;
+}
+
+impl CudaPlanDispatch for Cuda1dPlan {
+    type Output = crate::integration::Fixed1dResult;
+    fn call_frames<P: CudaPixel>(
+        &self,
+        frames: &[&[P]],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, CudaError> {
+        self.integrate_frames(frames, errors)
+    }
+    fn call_stack<P: CudaPixel>(
+        &self,
+        stack: &[P],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, CudaError> {
+        self.integrate_stack(stack, errors)
+    }
+}
+
+impl CudaPlanDispatch for Cuda2dPlan {
+    type Output = crate::integration::Fixed2dResult;
+    fn call_frames<P: CudaPixel>(
+        &self,
+        frames: &[&[P]],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, CudaError> {
+        self.integrate_frames(frames, errors)
+    }
+    fn call_stack<P: CudaPixel>(
+        &self,
+        stack: &[P],
+        errors: bool,
+    ) -> Result<Vec<Self::Output>, CudaError> {
+        self.integrate_stack(stack, errors)
+    }
+}
+
 impl Borrowed<'_> {
     fn slices<'a, T: Element>(
         &self,
@@ -550,34 +558,19 @@ impl Borrowed<'_> {
 
     /// Integrate on the device with the GIL released. The guards in `self`
     /// stay alive until the device call has synchronised.
-    fn run(
+    fn run_plan<D: CudaPlanDispatch>(
         &self,
         py: Python<'_>,
-        plan: &Cuda1dPlan,
+        plan: &D,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
         let results = dispatch_arrays!(
             self,
-            |frames| py.detach(|| plan.integrate_frames(&frames, errors)),
-            |stack| py.detach(|| plan.integrate_stack(stack, errors))
+            |frames| py.detach(|| plan.call_frames(&frames, errors)),
+            |stack| py.detach(|| plan.call_stack(stack, errors))
         )
         .map_err(cuda_error)?;
-        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
-    }
-
-    fn run_2d(
-        &self,
-        py: Python<'_>,
-        plan: &Cuda2dPlan,
-        errors: bool,
-    ) -> PyResult<Vec<PyIntegrationResult>> {
-        let results = dispatch_arrays!(
-            self,
-            |frames| py.detach(|| plan.integrate_frames(&frames, errors)),
-            |stack| py.detach(|| plan.integrate_stack(stack, errors))
-        )
-        .map_err(cuda_error)?;
-        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
+        Ok(results.into_iter().map(Into::into).collect())
     }
 
     fn run_2d_into(
@@ -611,31 +604,12 @@ fn alloc_pinned_numpy<'py>(
     let descr = np_dtype
         .cast::<numpy::PyArrayDescr>()
         .map_err(|_| PyTypeError::new_err("dtype must be a valid numpy dtype"))?;
-    let pixel = if descr.is_equiv_to(&numpy::dtype::<u16>(py)) {
-        Pixel::U16
-    } else if descr.is_equiv_to(&numpy::dtype::<u32>(py)) {
-        Pixel::U32
-    } else if descr.is_equiv_to(&numpy::dtype::<i32>(py)) {
-        Pixel::I32
-    } else if descr.is_equiv_to(&numpy::dtype::<f32>(py)) {
-        Pixel::F32
-    } else if descr.is_equiv_to(&numpy::dtype::<f64>(py)) {
-        Pixel::F64
-    } else {
-        return Err(PyTypeError::new_err(format!(
+    let pixel = Pixel::from_descr(py, descr).ok_or_else(|| {
+        PyTypeError::new_err(format!(
             "dtype must be native uint16, uint32, int32, float32 or float64, got {descr}"
-        )));
-    };
-    let (dim1, dim2) = shape;
-    let elems = n_frames
-        .checked_mul(dim1)
-        .and_then(|n| n.checked_mul(dim2))
-        .ok_or_else(|| PyValueError::new_err("pinned batch shape overflows usize"))?;
-    let bytes = elems
-        .checked_mul(pixel.itemsize())
-        .ok_or_else(|| PyValueError::new_err("pinned batch byte size overflows usize"))?;
-    let len = isize::try_from(bytes)
-        .map_err(|_| PyValueError::new_err("pinned batch byte size overflows isize"))?;
+        ))
+    })?;
+    let (bytes, len) = gpu::checked_batch_bytes(n_frames, shape, pixel.itemsize(), "pinned batch")?;
     let mut pinned = py.detach(|| alloc(bytes)).map_err(cuda_error)?;
     let ptr = pinned.as_mut_ptr().map_err(cuda_error)? as usize;
     let owner = Py::new(
@@ -647,7 +621,7 @@ fn alloc_pinned_numpy<'py>(
         },
     )?;
     let flat = numpy.call_method1("frombuffer", (owner.bind(py), np_dtype))?;
-    flat.call_method1("reshape", ((n_frames, dim1, dim2),))
+    flat.call_method1("reshape", ((n_frames, shape.0, shape.1),))
 }
 
 /// Private test hook: run the input checks and borrows of
@@ -737,7 +711,7 @@ impl PyCuda1dPlan {
     ) -> PyResult<PyIntegrationResult> {
         let borrowed = Borrowed::image(image, self.plan.shape())?;
         borrowed
-            .run(py, &self.plan, errors)?
+            .run_plan(py, &self.plan, errors)?
             .pop()
             .ok_or_else(|| PyRuntimeError::new_err("CUDA integration returned no result"))
     }
@@ -754,7 +728,7 @@ impl PyCuda1dPlan {
         images: &Bound<'_, PyAny>,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        Borrowed::batch(images, self.plan.shape())?.run(py, &self.plan, errors)
+        Borrowed::batch(images, self.plan.shape())?.run_plan(py, &self.plan, errors)
     }
 
     /// Allocate a writable 3D NumPy array `(n_frames, dim1, dim2)` backed by
@@ -791,16 +765,14 @@ impl PyCuda1dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let bslz4_dtype = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Cuda(received))?;
-        let buffers = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Cuda(received))?;
-        if buffers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let slices: Vec<&[u8]> = buffers.iter().map(gpu::Bslz4Chunk::as_slice).collect();
-        let results = py
-            .detach(|| self.plan.integrate_bslz4(&slices, bslz4_dtype, errors))
-            .map_err(cuda_error)?;
-        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
+        gpu::run_bslz4_batch(
+            py,
+            chunks,
+            dtype,
+            gpu::Bslz4ErrorPolicy::Cuda(received),
+            |slices, dt| self.plan.integrate_bslz4(slices, dt, errors),
+            cuda_error,
+        )
     }
 }
 
@@ -876,7 +848,7 @@ impl PyCuda2dPlan {
     ) -> PyResult<PyIntegrationResult> {
         let borrowed = Borrowed::image(image, self.plan.shape())?;
         borrowed
-            .run_2d(py, &self.plan, errors)?
+            .run_plan(py, &self.plan, errors)?
             .pop()
             .ok_or_else(|| PyRuntimeError::new_err("CUDA integration returned no result"))
     }
@@ -888,7 +860,7 @@ impl PyCuda2dPlan {
         images: &Bound<'_, PyAny>,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        Borrowed::batch(images, self.plan.shape())?.run_2d(py, &self.plan, errors)
+        Borrowed::batch(images, self.plan.shape())?.run_plan(py, &self.plan, errors)
     }
 
     #[pyo3(signature = (n_frames, dtype=None))]
@@ -911,16 +883,14 @@ impl PyCuda2dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let bslz4_dtype = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Cuda(received))?;
-        let buffers = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Cuda(received))?;
-        if buffers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let slices: Vec<&[u8]> = buffers.iter().map(gpu::Bslz4Chunk::as_slice).collect();
-        let results = py
-            .detach(|| self.plan.integrate_bslz4(&slices, bslz4_dtype, errors))
-            .map_err(cuda_error)?;
-        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
+        gpu::run_bslz4_batch(
+            py,
+            chunks,
+            dtype,
+            gpu::Bslz4ErrorPolicy::Cuda(received),
+            |slices, dt| self.plan.integrate_bslz4(slices, dt, errors),
+            cuda_error,
+        )
     }
 
     /// Integrate a batch of frames directly into a single contiguous 3D NumPy

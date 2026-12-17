@@ -1036,3 +1036,21 @@ fn metal_readonly_static_f64_and_mixed_list_fallback_cleanly() {
         );
     }
 }
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn alloc_shared_bytes_rejects_overflowing_sizes() {
+    let poni = Poni::load("test_data/v1.poni").unwrap();
+    let ai = Integrator::new(Geometry::new(16, 16, poni));
+    let plan = ai
+        .prepare_metal1d((16, 16), 8, &Metal1dOptions::new())
+        .expect("prepare_metal1d");
+    assert!(matches!(
+        plan.alloc_shared_bytes(usize::MAX),
+        Err(MetalError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        plan.alloc_shared_bytes(isize::MAX as usize),
+        Err(MetalError::InvalidInput(_))
+    ));
+}
