@@ -2,7 +2,6 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::{
-    borrow::Cow,
     collections::HashMap,
     ffi::c_void,
     ptr::NonNull,
@@ -26,23 +25,24 @@ use super::{
     Metal1dOptions, Metal1dPlan, Metal2dOptions, Metal2dPlan, MetalError, MetalInfo,
     MetalPrecision, sealed::Frames,
 };
-use crate::integration::{Bslz4Dtype, Fixed1dResult, InputOrder, Integrator};
-use crate::lut::prepared::Columns;
+pub(super) use crate::integration::gpu_common::Layout;
+use crate::integration::gpu_common::{
+    Bslz4Tile, DEFAULT_BATCH_BYTES, FRAMES_PER_LAUNCH, HostTable, HostTableError, LayoutRounding,
+    PARALLEL_STAGE_THRESHOLD, SLOT_BYTES, choose_layout, parse_bslz4_tile, with_table_1d,
+    with_table_2d,
+};
+use crate::integration::{Bslz4Dtype, Fixed1dResult, Integrator};
 
-/// Default chunk budget cap (1 GiB).
-const DEFAULT_BATCH_BYTES: usize = 1 << 30;
-/// Frames per kernel dispatch.
-const FRAMES_PER_LAUNCH: u32 = 256;
-/// Minimum element count before staging into shared memory uses Rayon.
-const PARALLEL_STAGE_THRESHOLD: usize = 65_536;
-/// Target tile staging size per pipeline slot (192 MiB: holds 4 Eiger 9M f32 frames).
-const SLOT_BYTES: usize = 192 << 20;
 /// Maximum average entries per bin that prefer `Layout::Thread` (1 thread/bin, ideal for sparse fine 2D cakes).
 pub(super) const THREAD_MAX_ENTRIES_PER_BIN: usize = 10;
-/// Maximum average entries per bin that prefer `Layout::SubWarp` (8 threads/bin, ideal for coarse 2D).
-const SUBWARP_MAX_ENTRIES_PER_BIN: usize = 256;
-/// Maximum average entries per bin that still prefer `Layout::Warp` over `Layout::Block`.
-const WARP_MAX_ENTRIES_PER_BIN: usize = 5000;
+
+fn map_table_error(error: HostTableError) -> MetalError {
+    match error {
+        HostTableError::Unsupported(msg) => MetalError::Unsupported(msg),
+        HostTableError::InvalidInput(msg) => MetalError::InvalidInput(msg),
+        HostTableError::Device(msg) => MetalError::Device(msg),
+    }
+}
 /// macOS VM page size (16 KiB on Apple Silicon ARM64, 4 KiB on x86_64).
 const PAGE_SIZE: usize = if cfg!(target_arch = "aarch64") {
     16_384
@@ -166,35 +166,6 @@ impl PixelKind {
             Self::U16 => size_of::<u16>(),
             Self::U32 => size_of::<u32>(),
             Self::I32 => size_of::<i32>(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Layout {
-    Block,
-    Warp,
-    SubWarp,
-    Thread,
-}
-
-impl Layout {
-    pub(super) fn bins_per_tg(self) -> u32 {
-        match self {
-            Self::Block => 1,
-            Self::Warp => 4,
-            Self::SubWarp => 16,
-            Self::Thread => 128,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Block => "block",
-            Self::Warp => "warp",
-            Self::SubWarp => "subwarp",
-            Self::Thread => "thread",
         }
     }
 }
@@ -614,251 +585,61 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
     })
 }
 
-/// Host CSR table in 32-bit device index types.
-struct HostTable<'a> {
-    pixels: u32,
-    bins: u32,
-    entries: u32,
-    rows: Vec<u32>,
-    columns: Cow<'a, [u32]>,
-    weights: Option<&'a [f64]>,
-    denominator: Vec<f64>,
-    radial: Vec<f64>,
+#[derive(Default)]
+struct GrowableBuf {
+    buf: Option<MetalHandle<dyn MTLBuffer>>,
+    cap: usize,
 }
 
-fn remap_columns_for_order<'a>(
-    columns: Cow<'a, [u32]>,
-    shape: (usize, usize),
-    order: InputOrder,
-) -> Cow<'a, [u32]> {
-    match order {
-        InputOrder::Detector => columns,
-        InputOrder::FlipVertical => {
-            let rows = shape.0 as u32;
-            let cols = shape.1 as u32;
-            Cow::Owned(
-                columns
-                    .iter()
-                    .map(|&idx| {
-                        let r = idx / cols;
-                        let c = idx % cols;
-                        (rows - 1 - r) * cols + c
-                    })
-                    .collect(),
-            )
+impl GrowableBuf {
+    fn ensure(
+        &mut self,
+        bytes: usize,
+        alloc: impl FnOnce(usize) -> Result<MetalHandle<dyn MTLBuffer>, MetalError>,
+    ) -> Result<&MetalHandle<dyn MTLBuffer>, MetalError> {
+        if self.cap < bytes || self.buf.is_none() {
+            // Drop the smaller buffer before allocating its replacement.
+            self.buf = None;
+            self.cap = 0;
+            let size = bytes.max(16);
+            self.buf = Some(alloc(size)?);
+            self.cap = size;
         }
+        Ok(self.buf.as_ref().unwrap())
+    }
+
+    fn ensure_shared(
+        &mut self,
+        device: &Device,
+        bytes: usize,
+    ) -> Result<&MetalHandle<dyn MTLBuffer>, MetalError> {
+        self.ensure(bytes, |n| device.alloc_shared_buffer(n))
+    }
+
+    fn ensure_private(
+        &mut self,
+        device: &Device,
+        bytes: usize,
+    ) -> Result<&MetalHandle<dyn MTLBuffer>, MetalError> {
+        self.ensure(bytes, |n| device.alloc_private_buffer(n))
+    }
+
+    fn get(&self) -> &MetalHandle<dyn MTLBuffer> {
+        self.buf.as_ref().unwrap()
     }
 }
 
-fn with_table_1d<R>(
-    integrator: &Integrator,
-    shape: (usize, usize),
-    bins: usize,
-    order: InputOrder,
-    use_table: impl FnOnce(&HostTable<'_>) -> Result<R, MetalError>,
-) -> Result<R, MetalError> {
-    let too_large = || MetalError::Unsupported("the Metal table exceeds 32-bit indices".into());
-    let pixels = u32::try_from(shape.0 * shape.1).map_err(|_| too_large())?;
-    let n_bins = u32::try_from(bins).map_err(|_| too_large())?;
-    let view = integrator.for_shape(shape.0, shape.1);
-    let norm = view.normalization();
-    let key = integrator.one_d_key(bins);
-    let lut = view.ensure_lut1d(key);
-    let mask = integrator.mask.as_ref().map(|m| m.data.as_slice());
-    let (table, denominator) = lut.fixed_csr_parts(mask, &norm);
-    let rows = table
-        .row_ptr
-        .iter()
-        .map(|&row| u32::try_from(row))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| too_large())?;
-    let entries = rows
-        .last()
-        .copied()
-        .ok_or_else(|| MetalError::Device("the Metal table has no rows".into()))?;
-    if entries > u32::MAX - 128 {
-        return Err(MetalError::Unsupported(format!(
-            "the Metal table has {entries} entries; at most {} are supported",
-            u32::MAX - 128
-        )));
-    }
-    let columns = remap_columns_for_order(
-        match &table.col_idx {
-            Columns::Compact(c) => Cow::Borrowed(c.as_slice()),
-            Columns::Wide(c) => Cow::Owned(
-                c.iter()
-                    .map(|&col| u32::try_from(col))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| too_large())?,
-            ),
-        },
-        shape,
-        order,
-    );
-    use_table(&HostTable {
-        pixels,
-        bins: n_bins,
-        entries,
-        rows,
-        columns,
-        weights: table.values.as_deref(),
-        denominator: denominator.to_vec(),
-        radial: lut.bins(),
-    })
-}
-
-fn with_table_2d<R>(
-    integrator: &Integrator,
-    shape: (usize, usize),
-    n_radial: usize,
-    n_azimuthal: usize,
-    azimuthal_range: Option<(f64, f64)>,
-    order: InputOrder,
-    use_table: impl FnOnce(&HostTable<'_>, Option<Vec<f64>>, Option<Vec<f64>>) -> Result<R, MetalError>,
-) -> Result<R, MetalError> {
-    let too_large = || MetalError::Unsupported("the Metal table exceeds 32-bit indices".into());
-    let pixels = u32::try_from(shape.0 * shape.1).map_err(|_| too_large())?;
-    let total_bins = n_radial.checked_mul(n_azimuthal).ok_or_else(too_large)?;
-    let n_bins = u32::try_from(total_bins).map_err(|_| too_large())?;
-    let view = integrator.for_shape(shape.0, shape.1);
-    let norm = view.normalization();
-    let (key, radial_axis, azimuthal_axis) = match azimuthal_range {
-        None => {
-            let key = integrator
-                .try_lut2d_key(&view, n_radial, n_azimuthal)
-                .map_err(MetalError::InvalidInput)?;
-            let radial = integrator.radial_range().map(|(lo, hi)| {
-                crate::math::histogram::bins(n_radial, lo, (hi - lo) / n_radial as f64)
-            });
-            (key, radial, None)
-        }
-        Some(range) => {
-            let grid = integrator
-                .azimuthal_range_grid(&view, n_radial, n_azimuthal, range)
-                .map_err(MetalError::InvalidInput)?;
-            let rad = grid.radial_centers();
-            let az = grid.azimuthal_centers();
-            (integrator.shared_grid_key(grid), Some(rad), Some(az))
-        }
-    };
-    let lut = view.ensure_lut2d(key);
-    let mask = integrator.mask.as_ref().map(|m| m.data.as_slice());
-    let (table, denominator) = lut.fixed_csr_parts(mask, &norm);
-    let rows = table
-        .row_ptr
-        .iter()
-        .map(|&row| u32::try_from(row))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| too_large())?;
-    let entries = rows
-        .last()
-        .copied()
-        .ok_or_else(|| MetalError::Device("the Metal table has no rows".into()))?;
-    if entries > u32::MAX - 128 {
-        return Err(MetalError::Unsupported(format!(
-            "the Metal table has {entries} entries; at most {} are supported",
-            u32::MAX - 128
-        )));
-    }
-    let columns = remap_columns_for_order(
-        match &table.col_idx {
-            Columns::Compact(c) => Cow::Borrowed(c.as_slice()),
-            Columns::Wide(c) => Cow::Owned(
-                c.iter()
-                    .map(|&col| u32::try_from(col))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| too_large())?,
-            ),
-        },
-        shape,
-        order,
-    );
-    use_table(
-        &HostTable {
-            pixels,
-            bins: n_bins,
-            entries,
-            rows,
-            columns,
-            weights: table.values.as_deref(),
-            denominator: denominator.to_vec(),
-            radial: Vec::new(),
-        },
-        radial_axis,
-        azimuthal_axis,
-    )
-}
-
-fn choose_layout(entries: u32, bins: u32, allow_subwarp: bool) -> Layout {
-    let avg = (entries as usize) / (bins as usize).max(1);
-    if allow_subwarp && avg <= THREAD_MAX_ENTRIES_PER_BIN {
-        Layout::Thread
-    } else if allow_subwarp && avg <= SUBWARP_MAX_ENTRIES_PER_BIN {
-        Layout::SubWarp
-    } else if avg <= WARP_MAX_ENTRIES_PER_BIN {
-        Layout::Warp
-    } else {
-        Layout::Block
-    }
-}
-
+#[derive(Default)]
 struct SlotScratch {
-    input_buf: Option<MetalHandle<dyn MTLBuffer>>,
-    input_cap: usize,
-    output_buf: Option<MetalHandle<dyn MTLBuffer>>,
-    output_cap: usize,
-    bslz4_comp_buf: Option<MetalHandle<dyn MTLBuffer>>,
-    bslz4_comp_cap: usize,
-    bslz4_desc_buf: Option<MetalHandle<dyn MTLBuffer>>,
-    bslz4_desc_cap: usize,
-    bslz4_decoded_buf: Option<MetalHandle<dyn MTLBuffer>>,
-    bslz4_decoded_cap: usize,
-    bslz4_err_buf: Option<MetalHandle<dyn MTLBuffer>>,
+    input: GrowableBuf,
+    output: GrowableBuf,
+    bslz4_comp: GrowableBuf,
+    bslz4_desc: GrowableBuf,
+    bslz4_decoded: GrowableBuf,
+    bslz4_err: GrowableBuf,
 }
 
 impl SlotScratch {
-    fn new() -> Self {
-        Self {
-            input_buf: None,
-            input_cap: 0,
-            output_buf: None,
-            output_cap: 0,
-            bslz4_comp_buf: None,
-            bslz4_comp_cap: 0,
-            bslz4_desc_buf: None,
-            bslz4_desc_cap: 0,
-            bslz4_decoded_buf: None,
-            bslz4_decoded_cap: 0,
-            bslz4_err_buf: None,
-        }
-    }
-
-    fn ensure_input(
-        &mut self,
-        device: &Device,
-        bytes: usize,
-    ) -> Result<&MetalHandle<dyn MTLBuffer>, MetalError> {
-        if self.input_cap < bytes || self.input_buf.is_none() {
-            let alloc = bytes.max(16);
-            self.input_buf = Some(device.alloc_shared_buffer(alloc)?);
-            self.input_cap = alloc;
-        }
-        Ok(self.input_buf.as_ref().unwrap())
-    }
-
-    fn ensure_output(
-        &mut self,
-        device: &Device,
-        bytes: usize,
-    ) -> Result<&MetalHandle<dyn MTLBuffer>, MetalError> {
-        if self.output_cap < bytes || self.output_buf.is_none() {
-            let alloc = bytes.max(16);
-            self.output_buf = Some(device.alloc_shared_buffer(alloc)?);
-            self.output_cap = alloc;
-        }
-        Ok(self.output_buf.as_ref().unwrap())
-    }
-
     fn ensure_bslz4(
         &mut self,
         device: &Device,
@@ -866,24 +647,10 @@ impl SlotScratch {
         desc_bytes: usize,
         decoded_bytes: usize,
     ) -> Result<(), MetalError> {
-        if self.bslz4_comp_cap < comp_bytes || self.bslz4_comp_buf.is_none() {
-            let alloc = comp_bytes.max(16);
-            self.bslz4_comp_buf = Some(device.alloc_shared_buffer(alloc)?);
-            self.bslz4_comp_cap = alloc;
-        }
-        if self.bslz4_desc_cap < desc_bytes || self.bslz4_desc_buf.is_none() {
-            let alloc = desc_bytes.max(16);
-            self.bslz4_desc_buf = Some(device.alloc_shared_buffer(alloc)?);
-            self.bslz4_desc_cap = alloc;
-        }
-        if self.bslz4_err_buf.is_none() {
-            self.bslz4_err_buf = Some(device.alloc_shared_buffer(16)?);
-        }
-        if self.bslz4_decoded_cap < decoded_bytes || self.bslz4_decoded_buf.is_none() {
-            let alloc = decoded_bytes.max(16);
-            self.bslz4_decoded_buf = Some(device.alloc_private_buffer(alloc)?);
-            self.bslz4_decoded_cap = alloc;
-        }
+        self.bslz4_comp.ensure_shared(device, comp_bytes)?;
+        self.bslz4_desc.ensure_shared(device, desc_bytes)?;
+        self.bslz4_err.ensure_shared(device, 16)?;
+        self.bslz4_decoded.ensure_private(device, decoded_bytes)?;
         Ok(())
     }
 }
@@ -895,7 +662,7 @@ struct Scratch {
 impl Scratch {
     fn new() -> Self {
         Self {
-            slots: [SlotScratch::new(), SlotScratch::new()],
+            slots: [SlotScratch::default(), SlotScratch::default()],
         }
     }
 }
@@ -994,13 +761,19 @@ impl Engine {
             )));
         }
 
-        let layout = choose_layout(table.entries, table.bins, allow_subwarp);
+        let layout = choose_layout(
+            table.entries,
+            table.bins,
+            allow_subwarp,
+            THREAD_MAX_ENTRIES_PER_BIN,
+            LayoutRounding::FloorAverage,
+        );
 
         // Pre-warm the default f32 intensity-only pipeline so first call has no stall.
         let _ = device.pipeline(PipelineKey {
             pixel: PixelKind::F32,
             acc_mode: precision.acc_mode(),
-            bins_per_tg: layout.bins_per_tg(),
+            bins_per_tg: layout.bins_per_group(),
             frames_per_tg: 8,
             weighted,
             with_variance: false,
@@ -1018,7 +791,7 @@ impl Engine {
             rows,
             columns,
             weights,
-            denominator: table.denominator.clone(),
+            denominator: table.denominator.to_vec(),
             max_batch_frames,
             scratch: Mutex::new(Scratch::new()),
         })
@@ -1066,7 +839,7 @@ impl Engine {
         let pipeline = self.device.pipeline(PipelineKey {
             pixel,
             acc_mode,
-            bins_per_tg: layout.bins_per_tg(),
+            bins_per_tg: layout.bins_per_group(),
             frames_per_tg,
             weighted: self.weighted,
             with_variance: errors,
@@ -1118,7 +891,7 @@ impl Engine {
             );
         }
 
-        let grid_x = self.bins.div_ceil(layout.bins_per_tg() as usize);
+        let grid_x = self.bins.div_ceil(layout.bins_per_group() as usize);
         let grid_y = (num_frames as usize).div_ceil(frames_per_tg as usize);
         let tg_grid = MTLSize {
             width: grid_x,
@@ -1378,10 +1151,10 @@ impl Engine {
             };
 
             let slot = &mut scratch.slots[slot_idx];
-            slot.ensure_output(&self.device, out_bytes)?;
+            slot.output.ensure_shared(&self.device, out_bytes)?;
             if zero_copy_contig.is_none() && zero_copy_list.is_none() {
-                slot.ensure_input(&self.device, in_bytes)?;
-                let dst = slot.input_buf.as_ref().unwrap().contents().as_ptr();
+                slot.input.ensure_shared(&self.device, in_bytes)?;
+                let dst = slot.input.get().contents().as_ptr();
                 stage_frames_into(frames, stacked, offset, count, self.pixels, dst);
             }
 
@@ -1389,48 +1162,48 @@ impl Engine {
                 MetalError::Device("failed to create Metal command buffer".into())
             })?;
 
-            let keep_alive = if let Some((zc_buf, zc_off)) = zero_copy_contig {
+            let encode = |pixel, binding| {
                 self.encode_integrate(
                     &cmd_buf,
-                    native_pixel_kind,
-                    InputBinding::Contiguous {
-                        buf: &zc_buf,
-                        offset: zc_off,
-                    },
-                    slot.output_buf.as_ref().unwrap(),
+                    pixel,
+                    binding,
+                    slot.output.get(),
                     count as u32,
                     errors,
                     layout_override,
-                )?;
-                vec![zc_buf]
-            } else if let Some((addrs, bufs)) = zero_copy_list {
-                self.encode_integrate(
-                    &cmd_buf,
-                    native_pixel_kind,
-                    InputBinding::PtrTable {
-                        addrs: &addrs,
-                        resources: &bufs,
-                    },
-                    slot.output_buf.as_ref().unwrap(),
-                    count as u32,
-                    errors,
-                    layout_override,
-                )?;
-                bufs
-            } else {
-                self.encode_integrate(
-                    &cmd_buf,
-                    staging_pixel_kind,
-                    InputBinding::Contiguous {
-                        buf: slot.input_buf.as_ref().unwrap(),
-                        offset: 0,
-                    },
-                    slot.output_buf.as_ref().unwrap(),
-                    count as u32,
-                    errors,
-                    layout_override,
-                )?;
-                Vec::new()
+                )
+            };
+            let keep_alive = match (zero_copy_contig, zero_copy_list) {
+                (Some((zc_buf, zc_off)), _) => {
+                    encode(
+                        native_pixel_kind,
+                        InputBinding::Contiguous {
+                            buf: &zc_buf,
+                            offset: zc_off,
+                        },
+                    )?;
+                    vec![zc_buf]
+                }
+                (None, Some((addrs, bufs))) => {
+                    encode(
+                        native_pixel_kind,
+                        InputBinding::PtrTable {
+                            addrs: &addrs,
+                            resources: &bufs,
+                        },
+                    )?;
+                    bufs
+                }
+                (None, None) => {
+                    encode(
+                        staging_pixel_kind,
+                        InputBinding::Contiguous {
+                            buf: slot.input.get(),
+                            offset: 0,
+                        },
+                    )?;
+                    Vec::new()
+                }
             };
             cmd_buf.commit();
 
@@ -1444,11 +1217,7 @@ impl Engine {
             };
             if let Some(prev) = pending.replace(next_tile) {
                 let (prev_slot, prev_off, prev_count) = prev.wait()?;
-                drain(
-                    prev_off,
-                    prev_count,
-                    scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
-                );
+                drain(prev_off, prev_count, scratch.slots[prev_slot].output.get());
             }
 
             offset += count;
@@ -1457,11 +1226,7 @@ impl Engine {
 
         if let Some(prev) = pending {
             let (prev_slot, prev_off, prev_count) = prev.wait()?;
-            drain(
-                prev_off,
-                prev_count,
-                scratch.slots[prev_slot].output_buf.as_ref().unwrap(),
-            );
+            drain(prev_off, prev_count, scratch.slots[prev_slot].output.get());
         }
 
         Ok(())
@@ -1558,8 +1323,12 @@ impl Engine {
             let count = (chunks.len() - offset).min(tile);
             let tile_chunks = &chunks[offset..offset + count];
 
-            let (descs, total_comp, max_block_bytes) =
-                parse_bslz4_tile(tile_chunks, self.pixels, elem_bytes, max_tg_mem)?;
+            let Bslz4Tile {
+                descs,
+                total_comp,
+                max_block_bytes,
+            } = parse_bslz4_tile(tile_chunks, self.pixels, elem_bytes, max_tg_mem)
+                .map_err(MetalError::InvalidInput)?;
 
             let decoded_bytes = count * self.pixels * elem_bytes;
             let out_bytes = count * self.bins * out_stride_bytes;
@@ -1567,17 +1336,11 @@ impl Engine {
 
             let slot = &mut scratch.slots[0];
             slot.ensure_bslz4(&self.device, total_comp, desc_bytes, decoded_bytes)?;
-            slot.ensure_output(&self.device, out_bytes)?;
+            slot.output.ensure_shared(&self.device, out_bytes)?;
 
             // Copy compressed chunks into shared Metal buffer.
             {
-                let comp_ptr = slot
-                    .bslz4_comp_buf
-                    .as_ref()
-                    .unwrap()
-                    .contents()
-                    .as_ptr()
-                    .cast::<u8>();
+                let comp_ptr = slot.bslz4_comp.get().contents().as_ptr().cast::<u8>();
                 let mut pos = 0usize;
                 for c in tile_chunks {
                     // SAFETY: `comp_buf` has capacity >= `total_comp`.
@@ -1589,24 +1352,12 @@ impl Engine {
             }
             // Copy descriptors and clear error flag.
             {
-                let desc_ptr = slot
-                    .bslz4_desc_buf
-                    .as_ref()
-                    .unwrap()
-                    .contents()
-                    .as_ptr()
-                    .cast::<u32>();
+                let desc_ptr = slot.bslz4_desc.get().contents().as_ptr().cast::<u32>();
                 // SAFETY: `desc_buf` has capacity >= `desc_bytes`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(descs.as_ptr(), desc_ptr, descs.len());
                 }
-                let err_ptr = slot
-                    .bslz4_err_buf
-                    .as_ref()
-                    .unwrap()
-                    .contents()
-                    .as_ptr()
-                    .cast::<u32>();
+                let err_ptr = slot.bslz4_err.get().contents().as_ptr().cast::<u32>();
                 // SAFETY: `err_buf` has capacity >= 16 bytes.
                 unsafe {
                     *err_ptr = 0;
@@ -1617,7 +1368,7 @@ impl Engine {
                 MetalError::Device("failed to create Metal command buffer".into())
             })?;
 
-            // Pass 1: GPU BSLZ4 decode into `slot.input_buf`.
+            // Pass 1: GPU BSLZ4 decode into `slot.bslz4_decoded`.
             let n_blocks = descs.len() / 4;
             if n_blocks > 0 {
                 let enc = cmd_buf.computeCommandEncoder().ok_or_else(|| {
@@ -1626,26 +1377,10 @@ impl Engine {
                 enc.setComputePipelineState(&bslz4_pipeline);
                 // SAFETY: buffers are valid for the lifetime of the command buffer.
                 unsafe {
-                    enc.setBuffer_offset_atIndex(
-                        Some(&**slot.bslz4_comp_buf.as_ref().unwrap()),
-                        0,
-                        0,
-                    );
-                    enc.setBuffer_offset_atIndex(
-                        Some(&**slot.bslz4_desc_buf.as_ref().unwrap()),
-                        0,
-                        1,
-                    );
-                    enc.setBuffer_offset_atIndex(
-                        Some(&**slot.bslz4_decoded_buf.as_ref().unwrap()),
-                        0,
-                        2,
-                    );
-                    enc.setBuffer_offset_atIndex(
-                        Some(&**slot.bslz4_err_buf.as_ref().unwrap()),
-                        0,
-                        3,
-                    );
+                    enc.setBuffer_offset_atIndex(Some(&**slot.bslz4_comp.get()), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&**slot.bslz4_desc.get()), 0, 1);
+                    enc.setBuffer_offset_atIndex(Some(&**slot.bslz4_decoded.get()), 0, 2);
+                    enc.setBuffer_offset_atIndex(Some(&**slot.bslz4_err.get()), 0, 3);
                     let tg_mem = (max_block_bytes as usize).max(16).div_ceil(16) * 16;
                     enc.setThreadgroupMemoryLength_atIndex(tg_mem, 0);
                 }
@@ -1669,10 +1404,10 @@ impl Engine {
                 &cmd_buf,
                 pixel_kind,
                 InputBinding::Contiguous {
-                    buf: slot.bslz4_decoded_buf.as_ref().unwrap(),
+                    buf: slot.bslz4_decoded.get(),
                     offset: 0,
                 },
-                slot.output_buf.as_ref().unwrap(),
+                slot.output.get(),
                 count as u32,
                 errors,
                 None,
@@ -1686,22 +1421,14 @@ impl Engine {
                 )));
             }
             // SAFETY: GPU execution has completed and `err_buf` is StorageModeShared.
-            let err_val = unsafe {
-                *slot
-                    .bslz4_err_buf
-                    .as_ref()
-                    .unwrap()
-                    .contents()
-                    .as_ptr()
-                    .cast::<u32>()
-            };
+            let err_val = unsafe { *slot.bslz4_err.get().contents().as_ptr().cast::<u32>() };
             if err_val != 0 {
                 return Err(MetalError::InvalidInput(
                     "corrupt or invalid Bitshuffle/LZ4 stream".into(),
                 ));
             }
 
-            drain(offset, count, slot.output_buf.as_ref().unwrap());
+            drain(offset, count, slot.output.get());
             offset += count;
         }
         Ok(())
@@ -1875,155 +1602,6 @@ fn copy_typed<T: Copy + Send + Sync>(
     }
 }
 
-fn parse_bslz4_tile(
-    chunks: &[&[u8]],
-    pixels: usize,
-    elem_bytes: usize,
-    max_tg_mem: usize,
-) -> Result<(Vec<u32>, usize, u32), MetalError> {
-    let expected_uncomp = pixels * elem_bytes;
-    let total_comp: usize = chunks.iter().map(|c| c.len()).sum();
-    if total_comp > u32::MAX as usize {
-        return Err(MetalError::InvalidInput(
-            "compressed tile exceeds 4 GiB".into(),
-        ));
-    }
-    let mut descs: Vec<u32> = Vec::with_capacity(chunks.len() * (expected_uncomp / 8192 + 2) * 4);
-    let mut max_block_bytes: u32 = 0;
-    let mut base_off: u32 = 0;
-    let u32_overflow =
-        || MetalError::InvalidInput("Bitshuffle/LZ4 offset exceeds 32-bit range".into());
-
-    for (frame_idx, chunk) in chunks.iter().enumerate() {
-        if chunk.len() < 12 {
-            return Err(MetalError::InvalidInput(
-                "Bitshuffle/LZ4 chunk shorter than 12-byte header".into(),
-            ));
-        }
-        let uncomp_bytes = u64::from_be_bytes(chunk[0..8].try_into().unwrap()) as usize;
-        if uncomp_bytes != expected_uncomp {
-            return Err(MetalError::InvalidInput(format!(
-                "Bitshuffle/LZ4 chunk uncompressed size {uncomp_bytes} does not match \
-                 plan frame size {expected_uncomp} bytes"
-            )));
-        }
-        let raw_block = u32::from_be_bytes(chunk[8..12].try_into().unwrap()) as usize;
-        let block_bytes = if raw_block == 0 { 8192 } else { raw_block };
-        if block_bytes == 0
-            || block_bytes > max_tg_mem
-            || !block_bytes.is_multiple_of(8 * elem_bytes)
-        {
-            return Err(MetalError::InvalidInput(format!(
-                "unsupported Bitshuffle/LZ4 block size {block_bytes} bytes (max {max_tg_mem})"
-            )));
-        }
-        let block_bytes_u32 = u32::try_from(block_bytes).map_err(|_| u32_overflow())?;
-        max_block_bytes = max_block_bytes.max(block_bytes_u32);
-        let max_full_comp = block_bytes + block_bytes / 255 + 16;
-        let block_elems = block_bytes / elem_bytes;
-        let n_full = pixels / block_elems;
-        let rem_elems = pixels % block_elems;
-        let rem_comp_elems = (rem_elems / 8) * 8;
-        let tail_raw_elems = rem_elems % 8;
-        let frame_dst = frame_idx * pixels;
-
-        let mut off = 12usize;
-        for b in 0..n_full {
-            if off.checked_add(4).is_none_or(|end| end > chunk.len()) {
-                return Err(MetalError::InvalidInput(
-                    "truncated Bitshuffle/LZ4 block header".into(),
-                ));
-            }
-            let comp_len = u32::from_be_bytes(chunk[off..off + 4].try_into().unwrap()) as usize;
-            off += 4;
-            if comp_len > max_full_comp {
-                return Err(MetalError::InvalidInput(format!(
-                    "Bitshuffle/LZ4 compressed block length {comp_len} exceeds LZ4 bound {max_full_comp}"
-                )));
-            }
-            if off
-                .checked_add(comp_len)
-                .is_none_or(|end| end > chunk.len())
-            {
-                return Err(MetalError::InvalidInput(
-                    "truncated Bitshuffle/LZ4 block payload".into(),
-                ));
-            }
-            let src_off = base_off
-                .checked_add(u32::try_from(off).map_err(|_| u32_overflow())?)
-                .ok_or_else(u32_overflow)?;
-            let comp_len_u32 = u32::try_from(comp_len).map_err(|_| u32_overflow())?;
-            let dst_off = u32::try_from(frame_dst + b * block_elems).map_err(|_| u32_overflow())?;
-            descs.push(src_off);
-            descs.push(comp_len_u32);
-            descs.push(dst_off);
-            descs.push(block_bytes_u32);
-            off += comp_len;
-        }
-        if rem_comp_elems > 0 {
-            if off.checked_add(4).is_none_or(|end| end > chunk.len()) {
-                return Err(MetalError::InvalidInput(
-                    "truncated Bitshuffle/LZ4 partial block header".into(),
-                ));
-            }
-            let comp_len = u32::from_be_bytes(chunk[off..off + 4].try_into().unwrap()) as usize;
-            off += 4;
-            let rem_bytes = rem_comp_elems * elem_bytes;
-            let max_rem_comp = rem_bytes + rem_bytes / 255 + 16;
-            if comp_len > max_rem_comp {
-                return Err(MetalError::InvalidInput(format!(
-                    "Bitshuffle/LZ4 partial compressed block length {comp_len} exceeds LZ4 bound {max_rem_comp}"
-                )));
-            }
-            if off
-                .checked_add(comp_len)
-                .is_none_or(|end| end > chunk.len())
-            {
-                return Err(MetalError::InvalidInput(
-                    "truncated Bitshuffle/LZ4 partial block payload".into(),
-                ));
-            }
-            let src_off = base_off
-                .checked_add(u32::try_from(off).map_err(|_| u32_overflow())?)
-                .ok_or_else(u32_overflow)?;
-            let comp_len_u32 = u32::try_from(comp_len).map_err(|_| u32_overflow())?;
-            let dst_off =
-                u32::try_from(frame_dst + n_full * block_elems).map_err(|_| u32_overflow())?;
-            let rem_bytes_u32 = u32::try_from(rem_bytes).map_err(|_| u32_overflow())?;
-            descs.push(src_off);
-            descs.push(comp_len_u32);
-            descs.push(dst_off);
-            descs.push(rem_bytes_u32);
-            off += comp_len;
-        }
-        if tail_raw_elems > 0 {
-            let raw_bytes = tail_raw_elems * elem_bytes;
-            if off
-                .checked_add(raw_bytes)
-                .is_none_or(|end| end > chunk.len())
-            {
-                return Err(MetalError::InvalidInput(
-                    "truncated Bitshuffle/LZ4 tail bytes".into(),
-                ));
-            }
-            let src_off = base_off
-                .checked_add(u32::try_from(off).map_err(|_| u32_overflow())?)
-                .ok_or_else(u32_overflow)?;
-            let raw_bytes_u32 = u32::try_from(raw_bytes).map_err(|_| u32_overflow())?;
-            let dst_off = u32::try_from(frame_dst + n_full * block_elems + rem_comp_elems)
-                .map_err(|_| u32_overflow())?;
-            descs.push(src_off);
-            descs.push(0x8000_0000 | raw_bytes_u32);
-            descs.push(dst_off);
-            descs.push(raw_bytes_u32);
-        }
-        base_off = base_off
-            .checked_add(u32::try_from(chunk.len()).map_err(|_| u32_overflow())?)
-            .ok_or_else(u32_overflow)?;
-    }
-    Ok((descs, total_comp, max_block_bytes))
-}
-
 pub(super) fn prepare(
     integrator: &Integrator,
     shape: (usize, usize),
@@ -2040,6 +1618,8 @@ pub(super) fn prepare(
         shape,
         n_points,
         options.input_order(),
+        "Metal",
+        map_table_error,
         |table| {
             let engine = Engine::build(
                 Arc::clone(&dev),
@@ -2083,6 +1663,8 @@ pub(super) fn prepare_2d(
         n_azimuthal,
         azimuthal_range,
         options.input_order(),
+        "Metal",
+        map_table_error,
         |table, radial_axis, azimuthal_axis| {
             let engine = Engine::build(
                 Arc::clone(&dev),

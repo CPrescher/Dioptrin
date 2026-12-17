@@ -40,7 +40,9 @@
 #![warn(dead_code)]
 use std::{fmt, str::FromStr};
 
-use super::{Fixed1dResult, InputOrder, IntegrationMethod, Integrator, MaskMode};
+#[cfg(test)]
+use super::IntegrationMethod;
+use super::{Fixed1dResult, InputOrder, Integrator, gpu_common};
 
 #[cfg(feature = "cuda")]
 mod device;
@@ -341,7 +343,7 @@ pub enum Bslz4Dtype {
     I32,
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 impl Bslz4Dtype {
     pub(crate) fn elem_bytes(self) -> usize {
         match self {
@@ -996,6 +998,15 @@ impl CudaPinnedBytes {
     }
 }
 
+impl From<gpu_common::ConfigError> for CudaError {
+    fn from(error: gpu_common::ConfigError) -> Self {
+        match error {
+            gpu_common::ConfigError::InvalidInput(msg) => Self::InvalidInput(msg),
+            gpu_common::ConfigError::Unsupported(msg) => Self::Unsupported(msg),
+        }
+    }
+}
+
 /// Checks steps 1 to 4 of [`Integrator::prepare_cuda1d`]; returns the number
 /// of pixels per frame.
 fn check_configuration(
@@ -1004,56 +1015,8 @@ fn check_configuration(
     n_points: usize,
     max_batch_bytes: Option<usize>,
 ) -> Result<usize, CudaError> {
-    if n_points == 0 || n_points > i32::MAX as usize {
-        return Err(CudaError::InvalidInput(format!(
-            "n_points must be between 1 and {}, got {n_points}",
-            i32::MAX
-        )));
-    }
-    if shape.0 == 0 || shape.1 == 0 {
-        return Err(CudaError::InvalidInput(format!(
-            "image shape ({}, {}) has a zero side",
-            shape.0, shape.1
-        )));
-    }
-    let pixels = shape
-        .0
-        .checked_mul(shape.1)
-        .filter(|&pixels| pixels <= u32::MAX as usize)
-        .ok_or_else(|| {
-            CudaError::InvalidInput(format!(
-                "image shape ({}, {}) exceeds {} pixels",
-                shape.0,
-                shape.1,
-                u32::MAX
-            ))
-        })?;
-    if max_batch_bytes == Some(0) {
-        return Err(CudaError::InvalidInput(
-            "max_batch_bytes must be positive".into(),
-        ));
-    }
-    if integrator.mask_mode != MaskMode::Fixed {
-        return Err(CudaError::Unsupported(
-            "CUDA 1D requires mask_mode fixed".into(),
-        ));
-    }
-    if !matches!(
-        integrator.method,
-        IntegrationMethod::Counting
-            | IntegrationMethod::PixelSplit
-            | IntegrationMethod::PyfaiFull
-            | IntegrationMethod::Supersampled { .. }
-    ) {
-        return Err(CudaError::Unsupported(format!(
-            "CUDA 1D supports the counting, pixel_split, pyfai_full and supersampled methods, not {:?}",
-            integrator.method
-        )));
-    }
-    integrator
-        .check_frame_shape(shape.0, shape.1)
-        .map_err(CudaError::InvalidInput)?;
-    Ok(pixels)
+    gpu_common::check_configuration(integrator, shape, n_points, max_batch_bytes, "CUDA 1D")
+        .map_err(Into::into)
 }
 
 impl Integrator {
@@ -1071,7 +1034,8 @@ impl Integrator {
     /// 1. `n_points` is 0 or above `i32::MAX`, a side of `shape` is 0, the
     ///    frame has more than `u32::MAX` pixels, or `max_batch_bytes` is 0:
     ///    [`CudaError::InvalidInput`].
-    /// 2. The mask mode is not [`MaskMode::Fixed`]: [`CudaError::Unsupported`].
+    /// 2. The mask mode is not [`MaskMode::Fixed`](super::MaskMode::Fixed):
+    ///    [`CudaError::Unsupported`].
     /// 3. The method is not counting, pixel_split, pyfai_full or supersampled:
     ///    [`CudaError::Unsupported`].
     /// 4. `shape` does not match the mask or the attached detector:
@@ -1116,27 +1080,15 @@ impl Integrator {
         azimuthal_range: Option<(f64, f64)>,
         options: &Cuda2dOptions,
     ) -> Result<Cuda2dPlan, CudaError> {
-        let total_bins = n_radial
-            .checked_mul(n_azimuthal)
-            .filter(|&b| b > 0 && b <= i32::MAX as usize)
-            .ok_or_else(|| {
-                CudaError::InvalidInput(format!(
-                    "2D bin count ({n_radial} x {n_azimuthal}) must be in 1..={}",
-                    i32::MAX
-                ))
-            })?;
-        let pixels = check_configuration(self, shape, total_bins, options.max_batch_bytes)?;
-        if let Some((min, _)) = self.radial_range()
-            && (!min.is_finite() || min < 0.0)
-        {
-            return Err(CudaError::InvalidInput(
-                "2D integration requires radial_range min >= 0".into(),
-            ));
-        }
-        if let Some(range) = azimuthal_range {
-            super::grid::IntegrationGrid2d::new(n_radial, n_azimuthal, (0.0, 1.0), range)
-                .map_err(CudaError::InvalidInput)?;
-        }
+        let pixels = gpu_common::check_configuration_2d(
+            self,
+            shape,
+            n_radial,
+            n_azimuthal,
+            azimuthal_range,
+            options.max_batch_bytes,
+            "CUDA 1D",
+        )?;
         #[cfg(feature = "cuda")]
         {
             device::prepare_2d(

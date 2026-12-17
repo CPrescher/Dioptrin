@@ -3,6 +3,7 @@ use pyo3::prelude::*;
 pub mod calibration;
 pub mod cuda;
 pub mod dynamic;
+mod gpu;
 pub mod integrator;
 pub mod metal;
 pub mod multi_integrator;

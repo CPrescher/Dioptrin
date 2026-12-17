@@ -11,17 +11,17 @@ use numpy::{
     Element, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
+use super::gpu;
 use super::results::PyIntegrationResult;
 use crate::integration::{
-    Bslz4Dtype, Cuda1dOptions, Cuda1dPlan, Cuda2dPlan, CudaError, CudaPinnedBytes, CudaPixel,
-    CudaPrecision, Fixed1dResult, Fixed2dResult, Integrator, cuda_info,
+    Cuda1dOptions, Cuda1dPlan, Cuda2dPlan, CudaError, CudaPinnedBytes, CudaPrecision, Integrator,
+    cuda_info,
 };
 
 create_exception!(
@@ -50,28 +50,19 @@ fn cuda_error(error: CudaError) -> PyErr {
     }
 }
 
-fn to_python(result: Fixed1dResult) -> PyIntegrationResult {
-    PyIntegrationResult {
-        radial: Some(result.radial),
-        azimuthal: None,
-        intensity: result.intensity,
-        errors: result.errors,
-        azimuthal_std: None,
-        n_radial: None,
-        n_azimuthal: None,
+fn cuda_options(
+    precision: &str,
+    device: usize,
+    max_batch_bytes: Option<usize>,
+) -> PyResult<Cuda1dOptions> {
+    let precision: CudaPrecision = precision.parse().map_err(cuda_error)?;
+    let mut options = Cuda1dOptions::new()
+        .with_precision(precision)
+        .with_device(device);
+    if let Some(bytes) = max_batch_bytes {
+        options = options.with_max_batch_bytes(bytes);
     }
-}
-
-fn to_python_2d(result: Fixed2dResult) -> PyIntegrationResult {
-    PyIntegrationResult {
-        radial: result.radial,
-        azimuthal: result.azimuthal,
-        intensity: result.intensity,
-        errors: result.errors,
-        azimuthal_std: None,
-        n_radial: Some(result.n_radial),
-        n_azimuthal: Some(result.n_azimuthal),
-    }
+    Ok(options)
 }
 
 /// Uploads the integrator's fixed-mask 1D table; called by
@@ -86,13 +77,7 @@ pub(crate) fn prepare(
     device: usize,
     max_batch_bytes: Option<usize>,
 ) -> PyResult<PyCuda1dPlan> {
-    let precision: CudaPrecision = precision.parse().map_err(cuda_error)?;
-    let mut options = Cuda1dOptions::new()
-        .with_precision(precision)
-        .with_device(device);
-    if let Some(bytes) = max_batch_bytes {
-        options = options.with_max_batch_bytes(bytes);
-    }
+    let options = cuda_options(precision, device, max_batch_bytes)?;
     let plan = py
         .detach(|| integrator.prepare_cuda1d(shape, n_points, &options))
         .map_err(cuda_error)?;
@@ -114,13 +99,7 @@ pub(crate) fn prepare_2d(
     device: usize,
     max_batch_bytes: Option<usize>,
 ) -> PyResult<PyCuda2dPlan> {
-    let precision: CudaPrecision = precision.parse().map_err(cuda_error)?;
-    let mut options = Cuda1dOptions::new()
-        .with_precision(precision)
-        .with_device(device);
-    if let Some(bytes) = max_batch_bytes {
-        options = options.with_max_batch_bytes(bytes);
-    }
+    let options = cuda_options(precision, device, max_batch_bytes)?;
     let plan = py
         .detach(|| {
             integrator.prepare_cuda2d(shape, n_radial, n_azimuthal, azimuthal_range, &options)
@@ -492,7 +471,56 @@ impl<'py> Borrowed<'py> {
             format!("images[{index}]")
         }
     }
+}
 
+macro_rules! dispatch_arrays {
+    ($self:expr, |$frames:ident| $on_frames:expr, |$stack:ident| $on_stack:expr) => {
+        match &$self.arrays {
+            Arrays::U16(arrays) => {
+                let $frames = $self.slices(arrays)?;
+                $on_frames
+            }
+            Arrays::U32(arrays) => {
+                let $frames = $self.slices(arrays)?;
+                $on_frames
+            }
+            Arrays::I32(arrays) => {
+                let $frames = $self.slices(arrays)?;
+                $on_frames
+            }
+            Arrays::F64(arrays) => {
+                let $frames = $self.slices(arrays)?;
+                $on_frames
+            }
+            Arrays::F32(arrays) => {
+                let $frames = $self.slices(arrays)?;
+                $on_frames
+            }
+            Arrays::StackU16(array) => {
+                let $stack = contiguous(array, "images")?;
+                $on_stack
+            }
+            Arrays::StackU32(array) => {
+                let $stack = contiguous(array, "images")?;
+                $on_stack
+            }
+            Arrays::StackI32(array) => {
+                let $stack = contiguous(array, "images")?;
+                $on_stack
+            }
+            Arrays::Stack64(array) => {
+                let $stack = contiguous(array, "images")?;
+                $on_stack
+            }
+            Arrays::Stack32(array) => {
+                let $stack = contiguous(array, "images")?;
+                $on_stack
+            }
+        }
+    };
+}
+
+impl Borrowed<'_> {
     fn slices<'a, T: Element>(
         &self,
         arrays: &'a [PyReadonlyArray2<'_, T>],
@@ -507,7 +535,7 @@ impl<'py> Borrowed<'py> {
     /// Number of frames, after taking the same slices `run` passes on.
     fn frames(&self, shape: (usize, usize)) -> PyResult<usize> {
         let pixels = shape.0 * shape.1;
-        let stack = |len: usize| {
+        let stack_len = |len: usize| {
             len.checked_div(pixels).ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "plan shape ({}, {}) must have non-zero sides",
@@ -515,18 +543,9 @@ impl<'py> Borrowed<'py> {
                 ))
             })
         };
-        match &self.arrays {
-            Arrays::U16(arrays) => Ok(self.slices(arrays)?.len()),
-            Arrays::U32(arrays) => Ok(self.slices(arrays)?.len()),
-            Arrays::I32(arrays) => Ok(self.slices(arrays)?.len()),
-            Arrays::F64(arrays) => Ok(self.slices(arrays)?.len()),
-            Arrays::F32(arrays) => Ok(self.slices(arrays)?.len()),
-            Arrays::StackU16(array) => stack(contiguous(array, "images")?.len()),
-            Arrays::StackU32(array) => stack(contiguous(array, "images")?.len()),
-            Arrays::StackI32(array) => stack(contiguous(array, "images")?.len()),
-            Arrays::Stack64(array) => stack(contiguous(array, "images")?.len()),
-            Arrays::Stack32(array) => stack(contiguous(array, "images")?.len()),
-        }
+        dispatch_arrays!(self, |frames| Ok(frames.len()), |stack| stack_len(
+            stack.len()
+        ))
     }
 
     /// Integrate on the device with the GIL released. The guards in `self`
@@ -537,20 +556,13 @@ impl<'py> Borrowed<'py> {
         plan: &Cuda1dPlan,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let results = match &self.arrays {
-            Arrays::U16(arrays) => frames_call(py, plan, &self.slices(arrays)?, errors),
-            Arrays::U32(arrays) => frames_call(py, plan, &self.slices(arrays)?, errors),
-            Arrays::I32(arrays) => frames_call(py, plan, &self.slices(arrays)?, errors),
-            Arrays::F64(arrays) => frames_call(py, plan, &self.slices(arrays)?, errors),
-            Arrays::F32(arrays) => frames_call(py, plan, &self.slices(arrays)?, errors),
-            Arrays::StackU16(array) => stack_call(py, plan, contiguous(array, "images")?, errors),
-            Arrays::StackU32(array) => stack_call(py, plan, contiguous(array, "images")?, errors),
-            Arrays::StackI32(array) => stack_call(py, plan, contiguous(array, "images")?, errors),
-            Arrays::Stack64(array) => stack_call(py, plan, contiguous(array, "images")?, errors),
-            Arrays::Stack32(array) => stack_call(py, plan, contiguous(array, "images")?, errors),
-        }
+        let results = dispatch_arrays!(
+            self,
+            |frames| py.detach(|| plan.integrate_frames(&frames, errors)),
+            |stack| py.detach(|| plan.integrate_stack(stack, errors))
+        )
         .map_err(cuda_error)?;
-        Ok(results.into_iter().map(to_python).collect())
+        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
     }
 
     fn run_2d(
@@ -559,27 +571,15 @@ impl<'py> Borrowed<'py> {
         plan: &Cuda2dPlan,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let results = match &self.arrays {
-            Arrays::U16(arrays) => frames_call_2d(py, plan, &self.slices(arrays)?, errors),
-            Arrays::U32(arrays) => frames_call_2d(py, plan, &self.slices(arrays)?, errors),
-            Arrays::I32(arrays) => frames_call_2d(py, plan, &self.slices(arrays)?, errors),
-            Arrays::F64(arrays) => frames_call_2d(py, plan, &self.slices(arrays)?, errors),
-            Arrays::F32(arrays) => frames_call_2d(py, plan, &self.slices(arrays)?, errors),
-            Arrays::StackU16(array) => {
-                stack_call_2d(py, plan, contiguous(array, "images")?, errors)
-            }
-            Arrays::StackU32(array) => {
-                stack_call_2d(py, plan, contiguous(array, "images")?, errors)
-            }
-            Arrays::StackI32(array) => {
-                stack_call_2d(py, plan, contiguous(array, "images")?, errors)
-            }
-            Arrays::Stack64(array) => stack_call_2d(py, plan, contiguous(array, "images")?, errors),
-            Arrays::Stack32(array) => stack_call_2d(py, plan, contiguous(array, "images")?, errors),
-        }
+        let results = dispatch_arrays!(
+            self,
+            |frames| py.detach(|| plan.integrate_frames(&frames, errors)),
+            |stack| py.detach(|| plan.integrate_stack(stack, errors))
+        )
         .map_err(cuda_error)?;
-        Ok(results.into_iter().map(to_python_2d).collect())
+        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
     }
+
     fn run_2d_into(
         &self,
         py: Python<'_>,
@@ -587,116 +587,67 @@ impl<'py> Borrowed<'py> {
         out_intensity: &mut [f64],
         out_errors: Option<&mut [f64]>,
     ) -> PyResult<()> {
-        match &self.arrays {
-            Arrays::U16(arrays) => {
-                frames_call_2d_into(py, plan, &self.slices(arrays)?, out_intensity, out_errors)
-            }
-            Arrays::U32(arrays) => {
-                frames_call_2d_into(py, plan, &self.slices(arrays)?, out_intensity, out_errors)
-            }
-            Arrays::I32(arrays) => {
-                frames_call_2d_into(py, plan, &self.slices(arrays)?, out_intensity, out_errors)
-            }
-            Arrays::F64(arrays) => {
-                frames_call_2d_into(py, plan, &self.slices(arrays)?, out_intensity, out_errors)
-            }
-            Arrays::F32(arrays) => {
-                frames_call_2d_into(py, plan, &self.slices(arrays)?, out_intensity, out_errors)
-            }
-            Arrays::StackU16(array) => stack_call_2d_into(
-                py,
-                plan,
-                contiguous(array, "images")?,
-                out_intensity,
-                out_errors,
-            ),
-            Arrays::StackU32(array) => stack_call_2d_into(
-                py,
-                plan,
-                contiguous(array, "images")?,
-                out_intensity,
-                out_errors,
-            ),
-            Arrays::StackI32(array) => stack_call_2d_into(
-                py,
-                plan,
-                contiguous(array, "images")?,
-                out_intensity,
-                out_errors,
-            ),
-            Arrays::Stack64(array) => stack_call_2d_into(
-                py,
-                plan,
-                contiguous(array, "images")?,
-                out_intensity,
-                out_errors,
-            ),
-            Arrays::Stack32(array) => stack_call_2d_into(
-                py,
-                plan,
-                contiguous(array, "images")?,
-                out_intensity,
-                out_errors,
-            ),
-        }
+        dispatch_arrays!(
+            self,
+            |frames| py.detach(|| plan.integrate_frames_into(&frames, out_intensity, out_errors)),
+            |stack| py.detach(|| plan.integrate_stack_into(stack, out_intensity, out_errors))
+        )
         .map_err(cuda_error)
     }
 }
 
-fn frames_call<T: CudaPixel>(
-    py: Python<'_>,
-    plan: &Cuda1dPlan,
-    frames: &[&[T]],
-    errors: bool,
-) -> Result<Vec<Fixed1dResult>, CudaError> {
-    py.detach(|| plan.integrate_frames(frames, errors))
-}
-
-fn stack_call<T: CudaPixel>(
-    py: Python<'_>,
-    plan: &Cuda1dPlan,
-    stack: &[T],
-    errors: bool,
-) -> Result<Vec<Fixed1dResult>, CudaError> {
-    py.detach(|| plan.integrate_stack(stack, errors))
-}
-
-fn frames_call_2d<T: CudaPixel>(
-    py: Python<'_>,
-    plan: &Cuda2dPlan,
-    frames: &[&[T]],
-    errors: bool,
-) -> Result<Vec<Fixed2dResult>, CudaError> {
-    py.detach(|| plan.integrate_frames(frames, errors))
-}
-
-fn stack_call_2d<T: CudaPixel>(
-    py: Python<'_>,
-    plan: &Cuda2dPlan,
-    stack: &[T],
-    errors: bool,
-) -> Result<Vec<Fixed2dResult>, CudaError> {
-    py.detach(|| plan.integrate_stack(stack, errors))
-}
-
-fn frames_call_2d_into<T: CudaPixel>(
-    py: Python<'_>,
-    plan: &Cuda2dPlan,
-    frames: &[&[T]],
-    out_intensity: &mut [f64],
-    out_errors: Option<&mut [f64]>,
-) -> Result<(), CudaError> {
-    py.detach(|| plan.integrate_frames_into(frames, out_intensity, out_errors))
-}
-
-fn stack_call_2d_into<T: CudaPixel>(
-    py: Python<'_>,
-    plan: &Cuda2dPlan,
-    stack: &[T],
-    out_intensity: &mut [f64],
-    out_errors: Option<&mut [f64]>,
-) -> Result<(), CudaError> {
-    py.detach(|| plan.integrate_stack_into(stack, out_intensity, out_errors))
+fn alloc_pinned_numpy<'py>(
+    py: Python<'py>,
+    shape: (usize, usize),
+    n_frames: usize,
+    dtype: Option<&Bound<'py, PyAny>>,
+    alloc: impl FnOnce(usize) -> Result<CudaPinnedBytes, CudaError> + Send,
+) -> PyResult<Bound<'py, PyAny>> {
+    let numpy = py.import("numpy")?;
+    let np_dtype = match dtype {
+        Some(d) => numpy.call_method1("dtype", (d,))?,
+        None => numpy.call_method1("dtype", ("float32",))?,
+    };
+    let descr = np_dtype
+        .cast::<numpy::PyArrayDescr>()
+        .map_err(|_| PyTypeError::new_err("dtype must be a valid numpy dtype"))?;
+    let pixel = if descr.is_equiv_to(&numpy::dtype::<u16>(py)) {
+        Pixel::U16
+    } else if descr.is_equiv_to(&numpy::dtype::<u32>(py)) {
+        Pixel::U32
+    } else if descr.is_equiv_to(&numpy::dtype::<i32>(py)) {
+        Pixel::I32
+    } else if descr.is_equiv_to(&numpy::dtype::<f32>(py)) {
+        Pixel::F32
+    } else if descr.is_equiv_to(&numpy::dtype::<f64>(py)) {
+        Pixel::F64
+    } else {
+        return Err(PyTypeError::new_err(format!(
+            "dtype must be native uint16, uint32, int32, float32 or float64, got {descr}"
+        )));
+    };
+    let (dim1, dim2) = shape;
+    let elems = n_frames
+        .checked_mul(dim1)
+        .and_then(|n| n.checked_mul(dim2))
+        .ok_or_else(|| PyValueError::new_err("pinned batch shape overflows usize"))?;
+    let bytes = elems
+        .checked_mul(pixel.itemsize())
+        .ok_or_else(|| PyValueError::new_err("pinned batch byte size overflows usize"))?;
+    let len = isize::try_from(bytes)
+        .map_err(|_| PyValueError::new_err("pinned batch byte size overflows isize"))?;
+    let mut pinned = py.detach(|| alloc(bytes)).map_err(cuda_error)?;
+    let ptr = pinned.as_mut_ptr().map_err(cuda_error)? as usize;
+    let owner = Py::new(
+        py,
+        PinnedBufferOwner {
+            _buf: Mutex::new(pinned),
+            ptr,
+            len,
+        },
+    )?;
+    let flat = numpy.call_method1("frombuffer", (owner.bind(py), np_dtype))?;
+    flat.call_method1("reshape", ((n_frames, dim1, dim2),))
 }
 
 /// Private test hook: run the input checks and borrows of
@@ -820,53 +771,9 @@ impl PyCuda1dPlan {
         n_frames: usize,
         dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let numpy = py.import("numpy")?;
-        let np_dtype = match dtype {
-            Some(d) => numpy.call_method1("dtype", (d,))?,
-            None => numpy.call_method1("dtype", ("float32",))?,
-        };
-        let descr = np_dtype
-            .cast::<numpy::PyArrayDescr>()
-            .map_err(|_| PyTypeError::new_err("dtype must be a valid numpy dtype"))?;
-        let pixel = if descr.is_equiv_to(&numpy::dtype::<u16>(py)) {
-            Pixel::U16
-        } else if descr.is_equiv_to(&numpy::dtype::<u32>(py)) {
-            Pixel::U32
-        } else if descr.is_equiv_to(&numpy::dtype::<i32>(py)) {
-            Pixel::I32
-        } else if descr.is_equiv_to(&numpy::dtype::<f32>(py)) {
-            Pixel::F32
-        } else if descr.is_equiv_to(&numpy::dtype::<f64>(py)) {
-            Pixel::F64
-        } else {
-            return Err(PyTypeError::new_err(format!(
-                "dtype must be native uint16, uint32, int32, float32 or float64, got {descr}"
-            )));
-        };
-        let (dim1, dim2) = self.plan.shape();
-        let elems = n_frames
-            .checked_mul(dim1)
-            .and_then(|n| n.checked_mul(dim2))
-            .ok_or_else(|| PyValueError::new_err("pinned batch shape overflows usize"))?;
-        let bytes = elems
-            .checked_mul(pixel.itemsize())
-            .ok_or_else(|| PyValueError::new_err("pinned batch byte size overflows usize"))?;
-        let len = isize::try_from(bytes)
-            .map_err(|_| PyValueError::new_err("pinned batch byte size overflows isize"))?;
-        let mut pinned = py
-            .detach(|| self.plan.alloc_pinned_bytes(bytes))
-            .map_err(cuda_error)?;
-        let ptr = pinned.as_mut_ptr().map_err(cuda_error)? as usize;
-        let owner = Py::new(
-            py,
-            PinnedBufferOwner {
-                _buf: Mutex::new(pinned),
-                ptr,
-                len,
-            },
-        )?;
-        let flat = numpy.call_method1("frombuffer", (owner.bind(py), np_dtype))?;
-        flat.call_method1("reshape", ((n_frames, dim1, dim2),))
+        alloc_pinned_numpy(py, self.plan.shape(), n_frames, dtype, |bytes| {
+            self.plan.alloc_pinned_bytes(bytes)
+        })
     }
 
     /// Decompress raw HDF5 Bitshuffle+LZ4 chunks directly on the GPU and
@@ -884,48 +791,16 @@ impl PyCuda1dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let bslz4_dtype = match dtype {
-            "uint16" | "u16" => Bslz4Dtype::U16,
-            "uint32" | "u32" => Bslz4Dtype::U32,
-            "int32" | "i32" => Bslz4Dtype::I32,
-            _ => {
-                return Err(PyTypeError::new_err(format!(
-                    "dtype must be 'uint16', 'uint32' or 'int32', got {dtype:?}"
-                )));
-            }
-        };
-        if !(chunks.is_instance_of::<PyList>() || chunks.is_instance_of::<PyTuple>()) {
-            return Err(PyTypeError::new_err(format!(
-                "chunks must be a list or tuple of byte buffers, got {}",
-                received(chunks)
-            )));
-        }
-        let mut buffers: Vec<PyBuffer<u8>> = Vec::new();
-        for item in chunks.try_iter()? {
-            let item = item?;
-            let buf = PyBuffer::<u8>::get(&item).map_err(|e| {
-                PyTypeError::new_err(format!("chunk must support the byte buffer protocol: {e}"))
-            })?;
-            if !buf.is_c_contiguous() {
-                return Err(PyValueError::new_err("chunk buffer must be C contiguous"));
-            }
-            buffers.push(buf);
-        }
+        let bslz4_dtype = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Cuda(received))?;
+        let buffers = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Cuda(received))?;
         if buffers.is_empty() {
             return Ok(Vec::new());
         }
-        let slices: Vec<&[u8]> = buffers
-            .iter()
-            .map(|buf| {
-                // SAFETY: `buf` holds a live Py_buffer lock for the duration of
-                // this synchronous call and is verified C-contiguous.
-                unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) }
-            })
-            .collect();
+        let slices: Vec<&[u8]> = buffers.iter().map(gpu::Bslz4Chunk::as_slice).collect();
         let results = py
             .detach(|| self.plan.integrate_bslz4(&slices, bslz4_dtype, errors))
             .map_err(cuda_error)?;
-        Ok(results.into_iter().map(to_python).collect())
+        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
     }
 }
 
@@ -1023,53 +898,9 @@ impl PyCuda2dPlan {
         n_frames: usize,
         dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let numpy = py.import("numpy")?;
-        let np_dtype = match dtype {
-            Some(d) => numpy.call_method1("dtype", (d,))?,
-            None => numpy.call_method1("dtype", ("float32",))?,
-        };
-        let descr = np_dtype
-            .cast::<numpy::PyArrayDescr>()
-            .map_err(|_| PyTypeError::new_err("dtype must be a valid numpy dtype"))?;
-        let pixel = if descr.is_equiv_to(&numpy::dtype::<u16>(py)) {
-            Pixel::U16
-        } else if descr.is_equiv_to(&numpy::dtype::<u32>(py)) {
-            Pixel::U32
-        } else if descr.is_equiv_to(&numpy::dtype::<i32>(py)) {
-            Pixel::I32
-        } else if descr.is_equiv_to(&numpy::dtype::<f32>(py)) {
-            Pixel::F32
-        } else if descr.is_equiv_to(&numpy::dtype::<f64>(py)) {
-            Pixel::F64
-        } else {
-            return Err(PyTypeError::new_err(format!(
-                "dtype must be native uint16, uint32, int32, float32 or float64, got {descr}"
-            )));
-        };
-        let (dim1, dim2) = self.plan.shape();
-        let elems = n_frames
-            .checked_mul(dim1)
-            .and_then(|n| n.checked_mul(dim2))
-            .ok_or_else(|| PyValueError::new_err("pinned batch shape overflows usize"))?;
-        let bytes = elems
-            .checked_mul(pixel.itemsize())
-            .ok_or_else(|| PyValueError::new_err("pinned batch byte size overflows usize"))?;
-        let len = isize::try_from(bytes)
-            .map_err(|_| PyValueError::new_err("pinned batch byte size overflows isize"))?;
-        let mut pinned = py
-            .detach(|| self.plan.alloc_pinned_bytes(bytes))
-            .map_err(cuda_error)?;
-        let ptr = pinned.as_mut_ptr().map_err(cuda_error)? as usize;
-        let owner = Py::new(
-            py,
-            PinnedBufferOwner {
-                _buf: Mutex::new(pinned),
-                ptr,
-                len,
-            },
-        )?;
-        let flat = numpy.call_method1("frombuffer", (owner.bind(py), np_dtype))?;
-        flat.call_method1("reshape", ((n_frames, dim1, dim2),))
+        alloc_pinned_numpy(py, self.plan.shape(), n_frames, dtype, |bytes| {
+            self.plan.alloc_pinned_bytes(bytes)
+        })
     }
 
     #[pyo3(signature = (chunks, dtype="uint32", *, errors=false))]
@@ -1080,48 +911,16 @@ impl PyCuda2dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Vec<PyIntegrationResult>> {
-        let bslz4_dtype = match dtype {
-            "uint16" | "u16" => Bslz4Dtype::U16,
-            "uint32" | "u32" => Bslz4Dtype::U32,
-            "int32" | "i32" => Bslz4Dtype::I32,
-            _ => {
-                return Err(PyTypeError::new_err(format!(
-                    "dtype must be 'uint16', 'uint32' or 'int32', got {dtype:?}"
-                )));
-            }
-        };
-        if !(chunks.is_instance_of::<PyList>() || chunks.is_instance_of::<PyTuple>()) {
-            return Err(PyTypeError::new_err(format!(
-                "chunks must be a list or tuple of byte buffers, got {}",
-                received(chunks)
-            )));
-        }
-        let mut buffers: Vec<PyBuffer<u8>> = Vec::new();
-        for item in chunks.try_iter()? {
-            let item = item?;
-            let buf = PyBuffer::<u8>::get(&item).map_err(|e| {
-                PyTypeError::new_err(format!("chunk must support the byte buffer protocol: {e}"))
-            })?;
-            if !buf.is_c_contiguous() {
-                return Err(PyValueError::new_err("chunk buffer must be C contiguous"));
-            }
-            buffers.push(buf);
-        }
+        let bslz4_dtype = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Cuda(received))?;
+        let buffers = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Cuda(received))?;
         if buffers.is_empty() {
             return Ok(Vec::new());
         }
-        let slices: Vec<&[u8]> = buffers
-            .iter()
-            .map(|buf| {
-                // SAFETY: `buf` holds a live Py_buffer lock for the duration of
-                // this synchronous call and is verified C-contiguous.
-                unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) }
-            })
-            .collect();
+        let slices: Vec<&[u8]> = buffers.iter().map(gpu::Bslz4Chunk::as_slice).collect();
         let results = py
             .detach(|| self.plan.integrate_bslz4(&slices, bslz4_dtype, errors))
             .map_err(cuda_error)?;
-        Ok(results.into_iter().map(to_python_2d).collect())
+        Ok(results.into_iter().map(PyIntegrationResult::from).collect())
     }
 
     /// Integrate a batch of frames directly into a single contiguous 3D NumPy
@@ -1136,37 +935,14 @@ impl PyCuda2dPlan {
     ) -> PyResult<Py<PyAny>> {
         let borrowed = Borrowed::batch(images, self.plan.shape())?;
         let n_frames = borrowed.frames(self.plan.shape())?;
-        let (n_az, n_rad) = (self.plan.n_azimuthal(), self.plan.n_radial());
-        // SAFETY: uninitialized buffer is written completely by `run_2d_into`
-        // before being returned to Python.
-        let intensity = unsafe { PyArray3::<f64>::new(py, [n_frames, n_az, n_rad], false) };
-        if errors {
-            let err_arr = unsafe { PyArray3::<f64>::new(py, [n_frames, n_az, n_rad], false) };
-            {
-                let mut i_rw = intensity.readwrite();
-                let mut e_rw = err_arr.readwrite();
-                let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-                })?;
-                let e_slice = e_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("errors output not contiguous: {e}"))
-                })?;
-                borrowed.run_2d_into(py, &self.plan, i_slice, Some(e_slice))?;
-            }
-            Ok((intensity.unbind(), err_arr.unbind())
-                .into_pyobject(py)?
-                .into_any()
-                .unbind())
-        } else {
-            {
-                let mut i_rw = intensity.readwrite();
-                let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-                })?;
-                borrowed.run_2d_into(py, &self.plan, i_slice, None)?;
-            }
-            Ok(intensity.unbind().into_any())
-        }
+        gpu::alloc_2d_stack_output(
+            py,
+            n_frames,
+            self.plan.n_azimuthal(),
+            self.plan.n_radial(),
+            errors,
+            |i_slice, e_slice| borrowed.run_2d_into(py, &self.plan, i_slice, e_slice),
+        )
     }
 
     /// Decompress raw HDF5 Bitshuffle+LZ4 chunks on the GPU and integrate them
@@ -1180,78 +956,22 @@ impl PyCuda2dPlan {
         dtype: &str,
         errors: bool,
     ) -> PyResult<Py<PyAny>> {
-        let bslz4_dtype = match dtype {
-            "uint16" | "u16" => Bslz4Dtype::U16,
-            "uint32" | "u32" => Bslz4Dtype::U32,
-            "int32" | "i32" => Bslz4Dtype::I32,
-            _ => {
-                return Err(PyTypeError::new_err(format!(
-                    "dtype must be 'uint16', 'uint32' or 'int32', got {dtype:?}"
-                )));
-            }
-        };
-        if !(chunks.is_instance_of::<PyList>() || chunks.is_instance_of::<PyTuple>()) {
-            return Err(PyTypeError::new_err(format!(
-                "chunks must be a list or tuple of byte buffers, got {}",
-                received(chunks)
-            )));
-        }
-        let mut buffers: Vec<PyBuffer<u8>> = Vec::new();
-        for item in chunks.try_iter()? {
-            let item = item?;
-            let buf = PyBuffer::<u8>::get(&item).map_err(|e| {
-                PyTypeError::new_err(format!("chunk must support the byte buffer protocol: {e}"))
-            })?;
-            if !buf.is_c_contiguous() {
-                return Err(PyValueError::new_err("chunk buffer must be C contiguous"));
-            }
-            buffers.push(buf);
-        }
-        let n_frames = buffers.len();
-        let (n_az, n_rad) = (self.plan.n_azimuthal(), self.plan.n_radial());
-        let slices: Vec<&[u8]> = buffers
-            .iter()
-            .map(|buf| {
-                // SAFETY: `buf` holds a live Py_buffer lock for the duration of
-                // this synchronous call and is verified C-contiguous.
-                unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) }
-            })
-            .collect();
-        let intensity = unsafe { PyArray3::<f64>::new(py, [n_frames, n_az, n_rad], false) };
-        if errors {
-            let err_arr = unsafe { PyArray3::<f64>::new(py, [n_frames, n_az, n_rad], false) };
-            {
-                let mut i_rw = intensity.readwrite();
-                let mut e_rw = err_arr.readwrite();
-                let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-                })?;
-                let e_slice = e_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("errors output not contiguous: {e}"))
-                })?;
+        let bslz4_dtype = gpu::parse_bslz4_dtype(dtype, gpu::Bslz4ErrorPolicy::Cuda(received))?;
+        let buffers = gpu::collect_bslz4_chunks(py, chunks, gpu::Bslz4ErrorPolicy::Cuda(received))?;
+        let slices: Vec<&[u8]> = buffers.iter().map(gpu::Bslz4Chunk::as_slice).collect();
+        gpu::alloc_2d_stack_output(
+            py,
+            buffers.len(),
+            self.plan.n_azimuthal(),
+            self.plan.n_radial(),
+            errors,
+            |i_slice, e_slice| {
                 py.detach(|| {
                     self.plan
-                        .integrate_bslz4_into(&slices, bslz4_dtype, i_slice, Some(e_slice))
+                        .integrate_bslz4_into(&slices, bslz4_dtype, i_slice, e_slice)
                 })
-                .map_err(cuda_error)?;
-            }
-            Ok((intensity.unbind(), err_arr.unbind())
-                .into_pyobject(py)?
-                .into_any()
-                .unbind())
-        } else {
-            {
-                let mut i_rw = intensity.readwrite();
-                let i_slice = i_rw.as_slice_mut().map_err(|e| {
-                    PyRuntimeError::new_err(format!("intensity output not contiguous: {e}"))
-                })?;
-                py.detach(|| {
-                    self.plan
-                        .integrate_bslz4_into(&slices, bslz4_dtype, i_slice, None)
-                })
-                .map_err(cuda_error)?;
-            }
-            Ok(intensity.unbind().into_any())
-        }
+                .map_err(cuda_error)
+            },
+        )
     }
 }
