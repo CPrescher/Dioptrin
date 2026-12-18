@@ -57,6 +57,17 @@ impl Layout {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "block" => Some(Self::Block),
+            "warp" => Some(Self::Warp),
+            "subwarp" => Some(Self::SubWarp),
+            "thread" => Some(Self::Thread),
+            _ => None,
+        }
+    }
+
     pub(crate) fn bins_per_group(self) -> u32 {
         match self {
             Self::Block => 1,

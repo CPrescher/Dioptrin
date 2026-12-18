@@ -18,23 +18,24 @@ from provenance import source_hashes
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CUDA_TEST = "integration::cuda::bench::paper::paper_native_cuda"
+CUDA_EXAMPLE = "benchmark_cuda_paper"
 BINS_DEFAULT = 2000
 
 
 def build_cuda(cargo):
     if not (ROOT / "Cargo.lock").is_file():
         subprocess.run([cargo, "generate-lockfile"], cwd=ROOT, check=True)
-    command = [cargo, "test", "--locked", "--release", "--features", "cuda", "--lib",
-               "--no-run", "--message-format=json"]
+    command = [cargo, "build", "--locked", "--release", "--features", "cuda",
+               "--example", CUDA_EXAMPLE, "--message-format=json"]
     output = subprocess.check_output(command, cwd=ROOT, text=True, encoding="utf-8")
     for line in output.splitlines():
         if line.startswith("{"):
             row = json.loads(line)
             if (row.get("reason") == "compiler-artifact" and row.get("executable")
-                    and row["target"]["name"] == "dioptrin" and row["profile"]["test"]):
+                    and row["target"]["name"] == CUDA_EXAMPLE
+                    and "example" in row["target"]["kind"]):
                 return Path(row["executable"])
-    raise RuntimeError("Cargo did not provide the CUDA test executable")
+    raise RuntimeError("Cargo did not provide the CUDA benchmark executable")
 
 
 def profile_opencl(engine, integrate, frames, repeats):
@@ -206,7 +207,7 @@ def measure_cuda(executable, config_path, config, nvrtc):
         search = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         environment[search] = str(nvrtc.resolve()) + os.pathsep + environment.get(search, "")
     result = subprocess.run(
-        [str(executable), CUDA_TEST, "--exact", "--ignored", "--nocapture"],
+        [str(executable)],
         cwd=ROOT, env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
     config_path.with_suffix(".log").write_text(result.stdout, encoding="utf-8")
@@ -217,9 +218,10 @@ def measure_cuda(executable, config_path, config, nvrtc):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cuda-exe", type=Path)
+    parser.add_argument("--cuda-exe", type=Path,
+                        help="Prebuilt benchmark_cuda_paper example executable (requires --allow-unverified-build)")
     parser.add_argument("--allow-unverified-build", action="store_true",
-                        help="Allow a prebuilt CUDA executable and label its source unverified")
+                        help="Allow a prebuilt benchmark_cuda_paper example executable and label its source unverified")
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument("--nvrtc", type=Path)
     parser.add_argument("--gpu-name", default="NVIDIA")
@@ -262,7 +264,12 @@ def main():
         cuda_executable=str(executable), cuda_sha256=sha256(executable),
         cuda_built_from_checkout=args.cuda_exe is None,
         cuda_source_sha256=source_hashes(ROOT) if args.cuda_exe is None else None,
-        cargo_lock_sha256=sha256(ROOT / "Cargo.lock"), rustflags=os.environ.get("RUSTFLAGS"),
+        cuda_runner_sha256=(
+            sha256(ROOT / "examples" / f"{CUDA_EXAMPLE}.rs") if args.cuda_exe is None else None
+        ),
+        cargo_lock_sha256=(
+            sha256(ROOT / "Cargo.lock") if (ROOT / "Cargo.lock").is_file() else None
+        ), rustflags=os.environ.get("RUSTFLAGS"),
         harness_sha256=sha256(Path(__file__)),
         hardware=capture(), python=sys.version,
         pyfai=importlib.metadata.version("pyFAI"), pyopencl=importlib.metadata.version("pyopencl"),

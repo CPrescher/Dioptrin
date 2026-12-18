@@ -155,6 +155,7 @@ fn options_and_precision_names() {
 
 #[cfg(feature = "cuda")]
 mod device {
+    use super::super::device::*;
     use super::*;
     use crate::integration::RadialUnit;
     use std::{error::Error, sync::Arc};

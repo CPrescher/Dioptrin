@@ -114,41 +114,6 @@ impl TiffFrame {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn read_i32_into<R: Read + Seek>(
-        reader: R,
-        shape: (usize, usize),
-        dst: &mut [i32],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use tiff::decoder::DecodingBuffer;
-        let mut decoder = super::open_tiff(reader)?;
-        super::require_single_channel(&mut decoder)?;
-        let (width, height) = decoder.dimensions()?;
-        let sample_format = decoder.find_tag_unsigned_vec::<u16>(Tag::SampleFormat)?;
-        if shape != (height as usize, width as usize)
-            || shape.0.checked_mul(shape.1) != Some(dst.len())
-            || decoder.colortype()? != tiff::ColorType::Gray(32)
-            || sample_format.as_deref() != Some(&[2])
-        {
-            return Err("direct TIFF loading requires a matching signed 32-bit image".into());
-        }
-        read_chunks(
-            &mut decoder,
-            width,
-            height,
-            dst.len(),
-            |decoder, offset, chunk| {
-                decoder.read_chunk_to_buffer(
-                    DecodingBuffer::I32(&mut dst[offset..]),
-                    chunk,
-                    width as usize,
-                )
-            },
-        )?;
-        flip_rows(dst, shape.1, shape.0);
-        Ok(())
-    }
-
     /// Compatibility path for custom tasks and statistics that consume f64 frames.
     pub fn to_frame(&self) -> Frame {
         Frame {

@@ -6,7 +6,6 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     sync::{Arc, Mutex, OnceLock, PoisonError},
-    time::Instant,
 };
 
 use objc2::rc::Retained;
@@ -208,8 +207,6 @@ pub(super) struct Device {
     shared_allocs: Mutex<HashMap<usize, Arc<MetalHandle<dyn MTLBuffer>>>>,
     supports_ptr_table: bool,
     pub(super) info: MetalInfo,
-    #[allow(dead_code)]
-    pub(super) compile_ms: f64,
 }
 
 impl Device {
@@ -563,7 +560,6 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
         .newCommandQueue()
         .ok_or_else(|| "failed to create Metal command queue".to_string())?;
 
-    let start = Instant::now();
     let options = MTLCompileOptions::new();
     if options.respondsToSelector(sel!(setMathMode:)) {
         options.setMathMode(MTLMathMode::Safe);
@@ -575,7 +571,6 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
     let library = mtl_device
         .newLibraryWithSource_options_error(&source, Some(&options))
         .map_err(|e| format!("failed to compile Metal kernels: {e}"))?;
-    let compile_ms = start.elapsed().as_secs_f64() * 1_000.0;
 
     let supports_gpu_address = mtl_device
         .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
@@ -595,7 +590,6 @@ fn initialise(ordinal: usize, info: &mut MetalInfo) -> Result<Device, String> {
         shared_allocs: Mutex::new(HashMap::new()),
         supports_ptr_table,
         info: info.clone(),
-        compile_ms,
     })
 }
 

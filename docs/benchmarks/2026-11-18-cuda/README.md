@@ -31,7 +31,13 @@ would complicate the compensated reduction.
 
 ## Reproduce
 
-The benchmark is an ignored test under the optional `cuda` feature. The
+> **Archived prototype harnesses:** The Rust test harnesses under
+> `src/integration/cuda/bench/` used by the scripts in this directory were
+> removed from `main` after commit `254c57f` once the public CUDA API and
+> `benchmarks/comparison/gpu_compare.py` (`examples/benchmark_cuda_paper.rs`)
+> superseded them. To rerun the scripts below, check out commit `254c57f`.
+
+The benchmark was an ignored test under the optional `cuda` feature. The
 driver and NVRTC libraries load at runtime. The default crate, documentation
 and Python builds have no CUDA dependency. On the RTX 5070 Ti, native
 `sm_120` support starts with CUDA 12.8, and NVIDIA introduced support for
