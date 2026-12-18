@@ -248,11 +248,13 @@ pub fn auto_calibrate_py(
 /// * `max_iter`          — maximum L-M iterations per refinement pass (default `200`)
 /// * `tol`               — L-M convergence tolerance (default `1e-9`)
 /// * `intensity_limit`   — optional upper intensity cutoff; when `None` (default), auto-detects
-///                         flat-topped saturation plateaus (`>= 65_000`)
+///                         flat-topped saturation plateaus (`>= 4_000`)
 /// * `peak_threshold_sigma` — optional MAD peak threshold multiplier; when `None` (default),
-///                         starts at `3.5σ` and relaxes automatically on faint images
+///                         starts at `3.5σ` and adapts automatically to local SNR and coverage
 /// * `search_half_width_px` — optional 2D ring-profile search half-width (pixels); when `None`
 ///                         (default), adapts to the 1D ring width and local inter-ring spacing
+/// * `polarization_factor` — optional linear X-ray polarization factor in `[-1, 1]`; when
+///                         `|P| >= 0.05`, calibrates `rot3` post-refinement if reliable
 #[pyfunction]
 #[pyo3(name = "auto_calibrate_image")]
 #[pyo3(signature = (
