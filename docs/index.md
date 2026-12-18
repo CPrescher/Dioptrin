@@ -1,8 +1,9 @@
 # Dioptrin user manual
 
-Dioptrin integrates diffraction images into 1D patterns and 2D cakes using a
-Rust engine, with bindings for Python. This manual brings together the guides,
-examples and API documentation maintained in this repository.
+Dioptrin integrates, simulates, and calibrates 2D X-ray powder diffraction
+images using a Rust engine, with bindings for Python and optional CUDA and
+Metal GPU acceleration. This manual brings together the guides, examples, and
+API documentation maintained in this repository.
 
 Start with [installation](installation.md) and the [Python API](python-api.md),
 or the [Rust integration examples](rust-api.md). The
@@ -27,6 +28,8 @@ HDF5_USAGE
 MULTI_DETECTOR
 detectors
 auto-calibration
+polarization-rot3
+distortion
 simulation
 validation/pyfai-full
 validation/pyfai-full-seam
@@ -34,6 +37,7 @@ validation/cached-pyfai
 validation/polygon-resident
 PERFORMANCE
 cuda
+metal
 benchmarking
 ```
 

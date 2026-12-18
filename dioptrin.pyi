@@ -2176,7 +2176,7 @@ def auto_calibrate_image(
         max_iter: Maximum L-M iterations per pass (default 200)
         tol: Relative cost tolerance for convergence (default 1e-9)
         intensity_limit: Optional upper intensity limit; when ``None`` (default),
-            auto-detects flat-topped saturation plateaus (``>= 65_000``)
+            auto-detects flat-topped saturation plateaus (``>= 4_000``)
         peak_threshold_sigma: Optional starting MAD peak threshold multiplier;
             when ``None`` (default), starts at ``3.5σ`` and adapts automatically
             using local SNR and spatial coverage

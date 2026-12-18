@@ -1,8 +1,12 @@
 # Dioptrin
 
-Dioptrin provides fast 1D and 2D diffraction integration using a compiled Rust
-engine. It supports pixel splitting, supersampling, detector corrections,
-Poisson uncertainties, azimuthal intensity spread, and batch integration.
+Dioptrin provides fast 1D and 2D X-ray diffraction integration, automatic
+calibration, spatial distortion fitting, and diffraction image simulation using
+a compiled Rust engine, with Python bindings and optional CUDA and Metal GPU
+backends. It supports pixel splitting, pyFAI-compatible full splitting,
+supersampling, physical detector models, detector corrections, Poisson
+uncertainties, azimuthal intensity spread, and multi-detector or streaming
+batch integration.
 
 See the [user manual](https://dioptrin.readthedocs.io/en/latest/) for API examples,
 HDF5 workflows and performance measurements.
@@ -136,7 +140,8 @@ cake = ai.integrate2d(image, 2000, 360, errors=True)
 ```
 
 The default `pixel_split` method retains its fractional polygon convention.
-`histogram` remains the separate unsplit legacy method. Singular beam pixels
+Legacy unweighted 1D histogramming is available via `integrate1d_histogram`
+(`method="histogram"` was removed in 0.16.0). Singular beam pixels
 and negligible boundary coverage are handled safely rather than reproduced
 bit for bit. See the [validation notes](https://github.com/CPrescher/Dioptrin/blob/v0.12.0/docs/validation/pyfai-full.md).
 
@@ -206,10 +211,40 @@ for these and the full list.
   4-frame tiling, `InputOrder::FlipVertical`, and GPU Bitshuffle/LZ4 decode.
   Starting with 0.15.2, prebuilt Linux (x86-64/ARM64) and Windows x64 wheels
   include `cuda` with embedded forward-compatible `compute_70` PTX (requiring
-  only an NVIDIA display driver on Volta+ GPUs, no CUDA Toolkit), and macOS
-  wheels include `metal`.
+  only a compatible NVIDIA display driver on Volta+ GPUs, no CUDA Toolkit;
+  Windows ARM64 wheels are CPU-only), and macOS wheels include `metal`.
 - **Breaking:** the legacy no-op `validate_license()` and `License*Error`
   names have been removed.
 
-See the [changelog](https://github.com/CPrescher/Dioptrin/blob/v0.15.2/CHANGELOG.md)
-for the full list.
+### Calibration, simulation, distortion fitting, and GPU/CPU performance (0.16.0–0.21.0)
+
+- **Unified 2D integration & API cleanup (`0.16.0`):** unified shared-grid 2D
+  cakes across all methods, frozen `IntegrationResult` objects, and removal of
+  `method="histogram"` (use `integrate1d_histogram` for legacy 1D histogramming).
+- **Diffraction simulation (`simulate_diffraction`):** synthetic 2D powder
+  diffraction images with Gaussian, Lorentzian, and pseudo-Voigt profiles,
+  calibrant intensities, coarse-grain ("spotty") rings, solid-angle and
+  polarization factors, subpixel oversampling, built-in detector models/masks,
+  and deterministic Poisson/readout noise.
+- **Zero-click 2D auto-calibration & image refinement (`auto_calibrate_image`,
+  `refine_image`, `extract_ring_peaks`):** blind 5-parameter geometry recovery
+  directly from raw 2D frames (including 5D tilted/strip-detector and
+  symmetry-guided extreme-tilt fallbacks), iterative 2D refinement with
+  outer-ring extension, and Rust `Arc<Detector>` support for distorted,
+  oriented, and transformed physical detector models.
+- **Polarization `rot3` calibration (`calibrate_rot3_polarization`):**
+  calibrates in-plane detector rotation `rot3` from azimuthal intensity
+  modulation on powder rings with automatic fallback to between-rings diffuse
+  scattering for spotty frames.
+- **Spatial detector distortion calibration (`estimate_distortion*`,
+  `estimate_distortion_image*`):** single- and multi-exposure estimation for
+  `smooth_spline`, `radial_optical`, `bow_z`, and `per_module` (with shifts,
+  `fit_z`, and per-module in-plane rotation `fit_rotation` / `rot_rad` in
+  `0.21.0`), cross-validation significance gating, and Fit2D `.spline` export.
+- **CPU, CUDA, and Metal throughput (`0.20.5`):** 4-frame tiled CPU batching
+  from 4 frames upward, parallel LUT/normalization builders, sparse 2D
+  1-thread-per-bin GPU dispatch, planar variance draining, and Metal zero-copy
+  pointer-table dispatch.
+
+See the [changelog](https://github.com/CPrescher/Dioptrin/blob/main/CHANGELOG.md)
+for the full release history.
