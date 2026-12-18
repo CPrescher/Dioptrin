@@ -699,9 +699,10 @@ impl PyCuda1dPlan {
         )
     }
 
-    /// Integrate one C-contiguous float64 or float32 image of the plan's
-    /// shape. The array is borrowed without copying and the GIL is released
-    /// while the frame is copied to the device, integrated and copied back.
+    /// Integrate one C-contiguous float64, float32, uint16, uint32 or int32
+    /// image of the plan's shape. The array is borrowed without copying and the
+    /// GIL is released while the frame is copied to the device, integrated and
+    /// copied back.
     #[pyo3(signature = (image, *, errors=false))]
     fn integrate1d(
         &self,

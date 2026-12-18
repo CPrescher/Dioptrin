@@ -27,6 +27,12 @@ use results::{PyBatchIterator, PyBatchResult, PyIntegrationResult};
 use simulation::simulate_diffraction_py;
 use utils::{rayon_num_threads, set_rayon_threads};
 
+/// Fast 1D and 2D X-ray powder diffraction integration, automatic calibration,
+/// polarization `rot3` calibration, spatial distortion fitting, and synthetic
+/// diffraction simulation powered by Rust (with optional CUDA and macOS Metal
+/// GPU plans).
+///
+/// Full manual: <https://dioptrin.readthedocs.io/en/latest/>
 #[pymodule]
 fn dioptrin(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rayon_num_threads, m)?)?;

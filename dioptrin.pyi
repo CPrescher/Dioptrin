@@ -1,4 +1,4 @@
-"""Type stubs for dioptrin - High-performance 1D/2D diffraction integration library."""
+"""Type stubs for dioptrin - Fast 1D/2D diffraction integration, calibration, and simulation."""
 
 from typing import Any, Iterable, Iterator, Literal, Optional, Tuple, Union
 
@@ -1563,14 +1563,18 @@ class Metal1dPlan:
         image: np.ndarray,
         *,
         errors: bool = False,
-    ) -> IntegrationResult: ...
+    ) -> IntegrationResult:
+        """Integrate one C-contiguous float64, float32, uint16, uint32 or int32 image of ``shape``."""
+        ...
 
     def batch1d(
         self,
         images: Union[list[np.ndarray], tuple[np.ndarray, ...], np.ndarray],
         *,
         errors: bool = False,
-    ) -> list[IntegrationResult]: ...
+    ) -> list[IntegrationResult]:
+        """Integrate a list or tuple of 2D images of one dtype, or one C-contiguous 3D array."""
+        ...
 
     def batch1d_bslz4(
         self,
@@ -1578,13 +1582,17 @@ class Metal1dPlan:
         dtype: Literal["uint16", "uint32", "int32"] = "uint32",
         *,
         errors: bool = False,
-    ) -> list[IntegrationResult]: ...
+    ) -> list[IntegrationResult]:
+        """Decompress raw HDF5 Bitshuffle+LZ4 chunks on the Metal GPU and integrate them in GPU memory."""
+        ...
 
     def alloc_shared_batch(
         self,
         n_frames: int,
         dtype: Literal["float32", "uint16", "uint32", "int32", "float64"] = "float32",
-    ) -> np.ndarray: ...
+    ) -> np.ndarray:
+        """Allocate a writable 3D NumPy array ``(n_frames, dim1, dim2)`` backed by Metal shared memory."""
+        ...
 
 
 class Metal2dPlan:
@@ -1616,21 +1624,27 @@ class Metal2dPlan:
         image: np.ndarray,
         *,
         errors: bool = False,
-    ) -> IntegrationResult: ...
+    ) -> IntegrationResult:
+        """Integrate one C-contiguous float64, float32, uint16, uint32 or int32 image of ``shape``."""
+        ...
 
     def batch2d(
         self,
         images: Union[list[np.ndarray], tuple[np.ndarray, ...], np.ndarray],
         *,
         errors: bool = False,
-    ) -> list[IntegrationResult]: ...
+    ) -> list[IntegrationResult]:
+        """Integrate a list or tuple of 2D images of one dtype, or one C-contiguous 3D array."""
+        ...
 
     def batch2d_stack(
         self,
         images: np.ndarray,
         *,
         errors: bool = False,
-    ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]: ...
+    ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+        """Integrate a C-contiguous 3D NumPy array directly into a 3D ``(n_frames, n_azimuthal, n_radial)`` array."""
+        ...
 
     def batch2d_bslz4(
         self,
@@ -1638,13 +1652,17 @@ class Metal2dPlan:
         dtype: Literal["uint16", "uint32", "int32"] = "uint32",
         *,
         errors: bool = False,
-    ) -> list[IntegrationResult]: ...
+    ) -> list[IntegrationResult]:
+        """Decompress raw HDF5 Bitshuffle+LZ4 chunks on the Metal GPU and integrate them to 2D in GPU memory."""
+        ...
 
     def alloc_shared_batch(
         self,
         n_frames: int,
         dtype: Literal["float32", "uint16", "uint32", "int32", "float64"] = "float32",
-    ) -> np.ndarray: ...
+    ) -> np.ndarray:
+        """Allocate a writable 3D NumPy array ``(n_frames, dim1, dim2)`` backed by Metal shared memory."""
+        ...
 
 
 # ---------------------------------------------------------------------------

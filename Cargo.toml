@@ -1,9 +1,9 @@
 [package]
 name = "dioptrin"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2024"
 license = "MIT"
-description = "Fast open-source 1D/2D diffraction integration with CSR lookup tables"
+description = "Fast open-source 1D/2D diffraction integration, calibration, and simulation with CSR/CSC lookup tables"
 repository = "https://github.com/CPrescher/Dioptrin"
 homepage = "https://dioptrin.readthedocs.io/"
 readme = "README.md"

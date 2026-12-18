@@ -5,6 +5,42 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.1] - 2026-12-18
+
+### Fixed
+
+- **Python GPU 2D stack output safety** (#113): tightened output buffer safety
+  and error handling in Python GPU 2D stack helpers (`src/python/gpu.rs`).
+- **Metal shared-buffer page-rounding overflow guard** (#115): guarded
+  `SharedBytes::new` in `src/integration/metal/device.rs` against overflowing
+  page-rounded allocations (`alloc_shared_bytes_rejects_overflowing_sizes`).
+
+### Changed
+
+- **Internal modularization & deduplication** (#111–#117):
+  - Unified shared GPU host (`src/integration/gpu_common.rs`), Python GPU
+    (`src/python/gpu.rs`), multi-detector, pixel-split, TIFF, batch file-worker,
+    and calibration helpers; simplified `SubpixelTransform` in `src/geometry.rs`.
+  - Standardized all modules to Rust 2024 layout and split large calibration
+    and Python binding files into focused submodules.
+  - Moved the Metal benchmark and active paper CUDA runner out of `src/` into
+    `examples/benchmark_metal.rs` and `examples/benchmark_cuda_paper.rs`,
+    removed historical CUDA prototype benchmark harnesses (~3.1k lines) and
+    unused `libloading` dev-dependency from `src/` / `Cargo.toml`.
+
+### Documentation
+
+- **Manual, README, PyPI page, and Python docstrings/stubs refresh** (#118):
+  - Added dedicated Sphinx manual chapters for macOS Metal GPU plans
+    (`docs/metal.md`), polarization `rot3` calibration
+    (`docs/polarization-rot3.md`), and spatial detector distortion calibration
+    (`docs/distortion.md`).
+  - Updated `docs/cuda.md` for 1D/2D plans and prebuilt wheels with embedded
+    forward-compatible `compute_70` PTX, updated `docs/auto-calibration.md`
+    for `refine_image`, `extract_ring_peaks`, extreme-tilt fallback, and
+    current thresholds, and refreshed `README.md`, `README-pypi.md`,
+    `dioptrin.pyi`, and Python module/method docstrings.
+
 ## [0.21.0] - 2026-12-11
 
 ### Added
