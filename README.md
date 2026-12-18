@@ -1,16 +1,41 @@
-# Dioptrin — Fast 1D/2D diffraction integration
+# Dioptrin — Fast 1D/2D diffraction integration, calibration & simulation
 
+Dioptrin is a compiled Rust library with Python bindings for high-throughput
+1D/2D X-ray powder diffraction integration, automatic detector calibration,
+spatial distortion fitting, and diffraction image simulation.
 
-[Physical detector geometry](docs/detectors.md) includes a frozen detector
-catalogue, orientations, nonuniform/curved quadrilateral coordinates, Fit2D
-splines and conversion. Attach a detector descriptor to use that physical
-mapping consistently for integration and refinement.
+## Key capabilities
 
-Dioptrin provides fast 1D/2D diffraction integration using sparse lookup tables.
-It supports counting, pixel-splitting, pyFAI-compatible full splitting (`pyfai_full`) and
-supersampled integration methods, and integrates in terms
-of two-theta (tth) and azimuthal coordinates. The `Integrator` handles geometry updates,
-polarization/solid-angle corrections, and optional masking for each frame.
+- **1D & 2D CPU integration:** sparse CSR/CSC lookup tables supporting
+  `counting`, `pixel_split`, pyFAI-compatible full splitting (`pyfai_full`),
+  and `supersampled` methods across `2th_rad`, `2th_deg`, `q_A^-1`, and
+  `q_nm^-1` with solid-angle/polarization corrections, fixed and dynamic masks,
+  Poisson uncertainties, azimuthal intensity spread (`azimuthal_std`),
+  4-frame SIMD-tiled batching, and streaming workers.
+- **Multi-detector integration:** merge images from multiple calibrated
+  detectors into a shared 1D pattern or 2D cake with `MultiIntegrator`
+  ([multi-detector guide](docs/MULTI_DETECTOR.md)).
+- **Physical detector geometry:** frozen 109-detector catalogue, orientations,
+  binning, nonuniform/curved quadrilateral pixel maps, Fit2D `.spline`
+  evaluation/serialization, and Fit2D ↔ PONI conversion
+  ([detectors guide](docs/detectors.md)).
+- **Optional GPU acceleration (experimental):** fixed-mask 1D and 2D plans on
+  **NVIDIA CUDA** (embedded forward-compatible `compute_70` PTX in Linux and
+  Windows x64 wheels; Windows ARM64 is CPU-only; [CUDA guide](docs/cuda.md))
+  and **macOS Metal** (Unified Memory zero-copy on Apple Silicon in macOS
+  wheels; [Metal guide](docs/metal.md)), both with native integer/float dtypes
+  and on-GPU Bitshuffle+LZ4 decompression.
+- **Automatic calibration, polarization `rot3`, and spatial distortion:**
+  zero-click 2D calibration (`auto_calibrate_image`) and iterative image
+  refinement (`refine_image`) ([auto-calibration guide](docs/auto-calibration.md)),
+  `rot3` calibration from linear X-ray polarization modulation
+  ([polarization `rot3` guide](docs/polarization-rot3.md)), and single/multi-exposure
+  spatial distortion fitting (`smooth_spline`, `radial_optical`, `bow_z`,
+  `per_module` with shifts/rotations/*z*, Fit2D `.spline` export;
+  [distortion guide](docs/distortion.md)).
+- **Diffraction image simulation:** physically consistent synthetic 2D frames
+  with Gaussian/Lorentzian/pseudo-Voigt rings, spotty crystallites, detector
+  masks, and deterministic noise ([simulation guide](docs/simulation.md)).
 
 ## User manual
 
@@ -352,7 +377,13 @@ cargo run --release --example batch_api [image.tif] [calibration.poni]
 ```
 Demonstrates the `batch` module API for processing multiple files in parallel. Shows different integration methods (1D, 2D, with/without errors) and compares sequential vs. parallel performance with various worker/thread configurations.
 
-All examples default to `test_data/CeO2_Pilatus1M.tif` and `test_data/v1.poni` if no arguments are provided.
+### Metal GPU Benchmark (macOS)
+```
+cargo run --release --features metal --example benchmark_metal
+```
+Benchmarks CPU vs. Metal 1D/2D integration, native integer inputs, zero-copy shared buffers, and on-GPU Bitshuffle+LZ4 decoding on macOS.
+
+All CPU examples default to `test_data/CeO2_Pilatus1M.tif` and `test_data/v1.poni` if no arguments are provided.
 
 <!-- manual-rust-end -->
 
@@ -676,9 +707,9 @@ See `docs/MULTI_DETECTOR.md` for full details including Rust API and pyFAI compa
 ### Thread Configuration
 
 ```python
-# Get/set global Rayon thread count
-threads = dioptrin.rayon_num_threads()
+# Configure the global Rayon pool before the first integration
 dioptrin.set_rayon_threads(8)
+threads = dioptrin.rayon_num_threads()
 
 # Batch methods accept worker/thread configuration
 results = integrator.batch1d(
@@ -690,28 +721,96 @@ results = integrator.batch1d(
 # Total threads used: num_workers * num_threads
 ```
 
-### Experimental CUDA 1D integration
+### Experimental CUDA 1D and 2D integration
 
-Fixed-mask 1D integration with the `counting`, `pixel_split` and `pyfai_full`
-methods can run on an NVIDIA GPU through an explicit plan. It is experimental
-(excluded from semver guarantees) and not included in the PyPI wheels; build
-with `maturin build --release --features python,cuda`. At run time it needs an
-NVIDIA driver and NVRTC.
+Fixed-mask 1D and 2D integration with all integration methods (`counting`,
+`pixel_split`, `pyfai_full`, and `supersampled`) can run on an NVIDIA GPU
+through explicit plans. It is experimental (excluded from semver guarantees).
+Starting with `0.15.2`, prebuilt Linux (x86-64/ARM64) and Windows x64 wheels
+include the `cuda` feature with embedded forward-compatible `compute_70` PTX
+(Windows ARM64 wheels are CPU-only), so Volta+ GPUs with a compatible NVIDIA
+display driver need no CUDA toolkit or NVRTC (NVRTC is used only as a
+fallback). To build from source, run
+`maturin build --release --features python,cuda`.
 
 ```python
 if dioptrin.cuda_available():        # dioptrin.cuda_info() explains why not
-    plan = integrator.prepare_cuda1d(image.shape, 2000)  # precision="f32_compensated"
-    result = plan.integrate1d(image, errors=True)        # IntegrationResult
-    results = plan.batch1d(frames)                       # list or 3D array
+    plan1d = integrator.prepare_cuda1d(image.shape, 2000)  # precision="f32_compensated"
+    result = plan1d.integrate1d(image, errors=True)        # IntegrationResult
+    results = plan1d.batch1d(frames)                       # list or 3D array
+
+    plan2d = integrator.prepare_cuda2d(image.shape, n_radial=1000, n_azimuthal=360)
+    stack_i, stack_e = plan2d.batch2d_stack(frames, errors=True)
 ```
 
-The plan is a snapshot of the integrator's mask, corrections, method, unit and
-radial range. Results agree with CPU `integrate1d` within the tolerance of the
-chosen precision, not bit for bit; `fast_math` and `sparse_layout` are ignored.
-CUDA is not fork-safe once initialised. Without CUDA support or a usable device,
-`prepare_cuda1d` raises `dioptrin.CudaUnavailableError`. See the
-[CUDA guide](https://dioptrin.readthedocs.io/en/latest/cuda.html) for
-requirements, precisions and errors.
+Plans accept `float64`, `float32`, `uint16`, `uint32`, and `int32` frames,
+page-locked buffers from `alloc_pinned_batch`, and raw HDF5 Bitshuffle+LZ4
+chunks via `batch1d_bslz4` / `batch2d_bslz4` / `batch2d_bslz4_stack`. Results
+agree with CPU integration within the tolerance of the chosen precision, not
+bit for bit; `fast_math` and `sparse_layout` are ignored. CUDA is not fork-safe
+once initialised. Without CUDA support or a usable device, `prepare_cuda*`
+raises `dioptrin.CudaUnavailableError`. See the
+[CUDA guide](https://dioptrin.readthedocs.io/en/latest/cuda.html) for full
+details.
+
+### Experimental Metal 1D and 2D integration (macOS)
+
+On macOS, prebuilt wheels (Apple Silicon and Intel) include the `metal` feature
+starting with `0.15.2` (build from source with
+`maturin build --release --features python,metal`). Metal plans follow the same
+plan pattern with `"f32_compensated"` (default) and `"f32"` precisions, Unified
+Memory zero-copy on Apple Silicon (including `alloc_shared_batch`), and on-GPU
+Bitshuffle+LZ4 decoding (`batch1d_bslz4`, `batch2d_bslz4`):
+
+```python
+if dioptrin.metal_available():       # dioptrin.metal_info() describes the GPU
+    plan1d = integrator.prepare_metal1d(image.shape, 2000)
+    results = plan1d.batch1d(frames, errors=True)
+
+    plan2d = integrator.prepare_metal2d(image.shape, n_radial=1000, n_azimuthal=360)
+    stack_i = plan2d.batch2d_stack(np.stack(frames))  # batch2d_stack takes a 3D array
+```
+
+See the [Metal guide](https://dioptrin.readthedocs.io/en/latest/metal.html) for
+requirements, precision, and zero-copy details.
+
+### Calibration, distortion fitting, and simulation
+
+Beyond integration, Dioptrin exposes automatic 2D geometry calibration,
+iterative refinement, `rot3` polarization calibration, spatial distortion
+estimation, and synthetic diffraction image generation (calibration routines
+take a 2D `float64` image with row 0 at the bottom):
+
+```python
+cal = dioptrin.Calibrant.builtin("CeO2")
+image_f64 = np.asarray(image, dtype=np.float64)
+
+# Zero-click 2D auto-calibration (no starting distance required)
+auto = dioptrin.auto_calibrate_image(
+    image_f64, cal, wavelength=0.4066e-10, pixel1=172e-6, polarization_factor=0.99
+)
+
+# Refine an existing PONI directly on an image
+refined = dioptrin.refine_image(image_f64, auto.poni, cal, polarization_factor=0.99)
+
+# Or run standalone rot3 calibration from linear X-ray polarization modulation
+pol = dioptrin.calibrate_rot3_polarization(image_f64, refined.poni, cal, polarization_factor=0.99)
+poni = pol.poni if pol.reliable else refined.poni
+
+# Estimate spatial detector distortion and export a Fit2D .spline file
+dist_res = dioptrin.estimate_distortion_image(image_f64, poni, cal, model="smooth_spline")
+if dist_res.distortion.significant:
+    spline_text = dist_res.distortion.to_fit2d_spline()
+
+# Simulate a synthetic 2D powder diffraction frame
+sim = dioptrin.simulate_diffraction(poni, cal, shape=image_f64.shape, poisson_noise=True)
+```
+
+See the [auto-calibration](https://dioptrin.readthedocs.io/en/latest/auto-calibration.html),
+[polarization `rot3`](https://dioptrin.readthedocs.io/en/latest/polarization-rot3.html),
+[distortion](https://dioptrin.readthedocs.io/en/latest/distortion.html), and
+[simulation](https://dioptrin.readthedocs.io/en/latest/simulation.html) guides
+for full Python and Rust documentation.
 
 <!-- manual-python-end -->
 
@@ -749,8 +848,9 @@ with `python3 scripts/bench_compare.py A B`; see
 
 Select `method="pyfai_full"` in Python or `IntegrationMethod::PyfaiFull`
 in Rust to use approximate pyFAI full-histogram splitting for **both 1D and
-2D**. The default `pixel_split` convention is unchanged. `histogram` remains
-the separate unsplit legacy method and is 1D only.
+2D**. The default `pixel_split` convention is unchanged. Legacy unweighted 1D
+histogramming is available via `integrate1d_histogram` (`method="histogram"`
+was removed in 0.16.0).
 
 ```python
 ai = dioptrin.Integrator("calibration.poni", method="pyfai_full", unit="2th_deg")

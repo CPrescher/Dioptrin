@@ -9,10 +9,12 @@
 //! returns [`CudaError::NotCompiled`], and [`cuda_info`] reports
 //! `compiled: false`.
 //!
-//! With the feature, the crate loads the CUDA driver (`libcuda`) and NVRTC
-//! (`libnvrtc`) at run time; neither the CUDA toolkit nor a GPU is needed to
-//! build. The kernels are compiled by NVRTC for the device's compute capability
-//! on first use of a device, once per process and device.
+//! With the feature, the crate loads the CUDA driver (`libcuda`) at run time
+//! and ships compressed, forward-compatible `compute_70` PTX that a compatible
+//! driver JIT-compiles on Volta+ GPUs without needing a CUDA toolkit or NVRTC.
+//! On older GPUs (or if loading the embedded PTX fails), it falls back to
+//! runtime compilation with NVRTC (`libnvrtc`). Neither the CUDA toolkit nor a
+//! GPU is needed to build; loaded modules are cached once per process and device.
 //!
 //! A [`Cuda1dPlan`] is a snapshot of an [`Integrator`]'s fixed-mask CSR lookup
 //! table, corrections (solid angle, polarisation), radial unit and radial
