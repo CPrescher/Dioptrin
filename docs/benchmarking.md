@@ -45,6 +45,11 @@ checkout provides their supporting modules, Rust harnesses, and fixtures.
 
 The [Eiger reproduction commands](https://github.com/CPrescher/Dioptrin/blob/main/docs/benchmarks/2026-11-18-cuda/README.md#reproduction)
 show how to build the isolated dioptrin-io variant and run the file benchmarks.
+The archived `docs/benchmarks/2026-11-18-cuda/` prototype scripts target the
+historical `src/integration/cuda/bench/` harnesses removed after commit
+`254c57f`; check out `254c57f` to rerun them. The active paper GPU comparison
+(`benchmarks/comparison/gpu_compare.py`) runs on `main` via
+`examples/benchmark_cuda_paper.rs`.
 
 ## Repeat the detector-size comparison
 

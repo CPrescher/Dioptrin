@@ -799,7 +799,7 @@ for the fixed-work Windows and macOS sweeps.
 
 The GPU runner uses the same geometry, detector masks, radial range and
 bin count. It requires pyopencl in the comparison environment and native
-CUDA with NVRTC available to the Rust test executable. Each prepared
+CUDA with NVRTC available to the `benchmark_cuda_paper` Rust example executable. Each prepared
 uint32 frame is checked against the fixture for exact representation.
 Dioptrin measures both ordinary and pinned uploads and calculates
 products and sums in f64. pyFAI uses its full-split CSR OpenCL engine

@@ -36,7 +36,7 @@
 //! with Python `multiprocessing` and the `fork` start method) after using this
 //! module in it.
 // The parent `integration` module allows dead code; re-enable the lint here so
-// items that only the tests and benchmarks use stay behind `cfg(test)`.
+// items that only the tests use stay behind `cfg(test)`.
 #![warn(dead_code)]
 use std::{fmt, str::FromStr};
 
@@ -46,12 +46,10 @@ use super::{Fixed1dResult, InputOrder, Integrator, gpu_common};
 
 #[cfg(feature = "cuda")]
 mod device;
-// The prototype benchmarks reach the internal device types through `super::*`.
-#[cfg(all(feature = "cuda", test))]
-use device::*;
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub use device::{PaperBatchTimings, PaperCudaHarness};
 
-#[cfg(all(feature = "cuda", test))]
-mod bench;
 #[cfg(test)]
 mod tests;
 

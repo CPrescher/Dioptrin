@@ -1,8 +1,8 @@
-//! Device side of the CUDA 1D integration (feature `cuda`).
+//! Device side of the CUDA 1D/2D integration (feature `cuda`).
 //!
-//! `Cuda`, `Plan`, `Batch`, `Kernel`, `Accumulation` and `Layout` are the
-//! prototype's internal types, still used by the test-only benchmarks; the
-//! public [`Cuda1dPlan`] wraps a `Plan` in an [`Engine`].
+//! `Cuda`, `Plan`, `Kernel`, `Accumulation` and `Layout` are the internal device
+//! types; the public [`Cuda1dPlan`] and [`Cuda2dPlan`](super::Cuda2dPlan) wrap a
+//! `Plan` in an [`Engine`].
 use std::{
     any::Any,
     borrow::Cow,
@@ -17,14 +17,16 @@ use std::{
 use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, DriverError,
-        LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits, sys::CUresult,
+        HostSlice, LaunchConfig, PinnedHostSlice, PushKernelArg, ValidAsZeroBits,
+        sys::{CUevent_flags, CUresult},
     },
     nvrtc::{CompileError, CompileOptions, Ptx, compile_ptx_with_opts},
 };
 use rayon::prelude::*;
 
 use super::{
-    Bslz4Dtype, Cuda1dOptions, Cuda1dPlan, CudaError, CudaInfo, CudaPrecision, sealed::Frames,
+    Bslz4Dtype, Cuda1dOptions, Cuda1dPlan, CudaError, CudaInfo, CudaPrecision, check_configuration,
+    sealed::Frames,
 };
 use crate::integration::gpu_common::{
     Bslz4Tile, DEFAULT_BATCH_BYTES, FRAMES_PER_LAUNCH, HostTableError, LayoutRounding,
@@ -33,8 +35,6 @@ use crate::integration::gpu_common::{
 };
 pub(super) use crate::integration::gpu_common::{HostTable, Layout};
 use crate::integration::{Fixed1dResult, InputOrder, Integrator};
-#[cfg(test)]
-use {super::check_configuration, cudarc::driver::HostSlice};
 
 /// CUDA API version of the cudarc bindings selected in `Cargo.toml`
 /// (feature `cuda-13040`).
@@ -79,7 +79,7 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, CudaError>) -> Result<T, CudaErro
 pub(super) enum Accumulation {
     Plain,
     Compensated,
-    /// Only the prototype tests and benchmarks use it.
+    /// Only the prototype kernel tests use it.
     #[cfg_attr(not(test), allow(dead_code))]
     Double,
 }
@@ -102,12 +102,6 @@ pub(super) struct Device {
     pub(super) context: Arc<CudaContext>,
     pub(super) module: Arc<CudaModule>,
     pub(super) info: CudaInfo,
-    /// Read by the benchmarks only.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) compile_ms: f64,
-    /// Read by the benchmarks only.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) module_ms: f64,
 }
 
 /// Returns the cached state of device `ordinal`, initialising it on first use.
@@ -214,12 +208,11 @@ fn initialise(ordinal: usize, info: &mut CudaInfo) -> Result<Device, String> {
     info.total_memory_bytes = context.total_mem().ok();
 
     let mut precompiled_err: Option<String> = None;
-    let (module, compile_ms, module_ms) = if (major, minor) >= PRECOMPILED_PTX_MIN_CC {
+    let module = if (major, minor) >= PRECOMPILED_PTX_MIN_CC {
         match precompiled_ptx() {
             Ok(ptx_src) if ptx_src.contains(".version") => {
-                let start = Instant::now();
                 match context.load_module(Ptx::from_src(ptx_src)) {
-                    Ok(module) => (module, 0.0, elapsed_ms(start)),
+                    Ok(module) => module,
                     Err(error) => {
                         precompiled_err = Some(format!(
                             "loading precompiled PTX for compute capability {major}.{minor} failed ({error})"
@@ -250,8 +243,6 @@ fn initialise(ordinal: usize, info: &mut CudaInfo) -> Result<Device, String> {
         context,
         module,
         info: info.clone(),
-        compile_ms,
-        module_ms,
     })
 }
 
@@ -262,7 +253,7 @@ fn load_via_nvrtc(
     major: i32,
     minor: i32,
     precompiled_err: Option<String>,
-) -> Result<(Arc<CudaModule>, f64, f64), String> {
+) -> Result<Arc<CudaModule>, String> {
     if !nvrtc_present {
         return Err(match precompiled_err {
             Some(err) => format!(
@@ -275,7 +266,6 @@ fn load_via_nvrtc(
             ),
         });
     }
-    let start = Instant::now();
     let architecture = format!("compute_{major}{minor}");
     let ptx = compile_ptx_with_opts(
         include_str!("kernels.cu"),
@@ -297,15 +287,11 @@ fn load_via_nvrtc(
         ),
         other => format!("NVRTC failed for {architecture}: {other}"),
     })?;
-    let compile_ms = elapsed_ms(start);
-    let start = Instant::now();
-    let module = context.load_module(ptx).map_err(|error| {
+    context.load_module(ptx).map_err(|error| {
         format!(
             "loading NVRTC PTX for compute capability {major}.{minor} failed ({error}); check driver and NVRTC compatibility"
         )
-    })?;
-    let module_ms = elapsed_ms(start);
-    Ok((module, compile_ms, module_ms))
+    })
 }
 
 /// A device and one stream on it. Cloning shares both.
@@ -333,8 +319,8 @@ impl Cuda {
         Ok(Self { device, stream })
     }
 
-    /// Device 0 for tests and benchmarks, or `None` (a skip) when it is
-    /// unavailable. Panics instead when `DIOPTRIN_REQUIRE_CUDA` is set.
+    /// Device 0 for tests, or `None` (a skip) when it is unavailable.
+    /// Panics instead when `DIOPTRIN_REQUIRE_CUDA` is set.
     #[cfg(test)]
     pub(super) fn probe() -> Option<Self> {
         match Self::open(0) {
@@ -390,7 +376,6 @@ impl Cuda {
         let weights = table.weights.map(encode_weights);
         let (columns, w, weighted) = device_arrays(table, weights.as_deref(), &unit_weight);
         let outcome = guarded(|| {
-            let start = Instant::now();
             let rows = self.stream.clone_htod(&table.rows)?;
             let columns = self.stream.clone_htod(columns)?;
             let weights_device = self.stream.clone_htod(w)?;
@@ -406,7 +391,6 @@ impl Cuda {
                 weights: weights_device,
                 weighted,
                 denominator,
-                upload_ms: elapsed_ms(start),
             })
         });
         if outcome.is_err() {
@@ -513,7 +497,7 @@ pub(super) struct Plan<T = f32> {
     pub(super) cuda: Cuda,
     pub(super) pixels: u32,
     pub(super) bins: u32,
-    /// Read by the tests and benchmarks only.
+    /// Read by the tests only.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) entries: u32,
     pub(super) rows: CudaSlice<u32>,
@@ -521,12 +505,9 @@ pub(super) struct Plan<T = f32> {
     pub(super) weights: CudaSlice<T>,
     pub(super) weighted: u32,
     pub(super) denominator: CudaSlice<f64>,
-    /// Read by the benchmarks only.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) upload_ms: f64,
 }
 
-/// Prototype batch of the tests and benchmarks; public plans use `Engine`.
+/// Prototype batch of the internal kernel tests; public plans use `Engine`.
 #[cfg(test)]
 pub(super) struct Batch<'a, T = f32, I = T> {
     pub(super) plan: &'a Plan<T>,
@@ -547,16 +528,7 @@ pub(super) struct Kernel<T = f32, I = T> {
 #[cfg(test)]
 impl<T: DeviceRepr + ValidAsZeroBits> Plan<T> {
     pub(super) fn batch(&self, frames: u32, errors: bool) -> Result<Batch<'_, T>, CudaError> {
-        self.batch_on(frames, errors, Arc::clone(&self.cuda.stream))
-    }
-
-    pub(super) fn batch_on(
-        &self,
-        frames: u32,
-        errors: bool,
-        stream: Arc<CudaStream>,
-    ) -> Result<Batch<'_, T>, CudaError> {
-        self.batch_with_input(frames, errors, stream)
+        self.batch_with_input(frames, errors, Arc::clone(&self.cuda.stream))
     }
 
     pub(super) fn batch_with_input<I: DeviceRepr + ValidAsZeroBits>(
@@ -749,37 +721,6 @@ impl Plan<f64> {
     }
 }
 
-/// Rounds the first `len` values of `source` to `f32` into `destination`
-/// with the `cast_f64_input` kernel.
-#[cfg(test)]
-fn cast_f64(
-    stream: &Arc<CudaStream>,
-    cast: &CudaFunction,
-    source: &CudaSlice<f64>,
-    destination: &mut CudaSlice<f32>,
-    len: usize,
-) -> Result<(), CudaError> {
-    if len == 0 || len > source.len() || len > destination.len() {
-        return Err(CudaError::InvalidInput(
-            "f64 cast must be non-empty and fit both buffers".into(),
-        ));
-    }
-    let source = source.slice(..len);
-    let mut destination = destination.slice_mut(..len);
-    let config = LaunchConfig {
-        grid_dim: (len.div_ceil(256).min(65_535) as u32, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let len = len as u64;
-    let mut launch = stream.launch_builder(cast);
-    launch.arg(&source).arg(&mut destination).arg(&len);
-    // SAFETY: both views cover len elements and cast is the matching
-    // f64-to-f32 grid-stride function of this module.
-    unsafe { launch.launch(config)? };
-    Ok(())
-}
-
 #[cfg(test)]
 impl<T: DeviceRepr, I: DeviceRepr> Batch<'_, T, I> {
     pub(super) fn upload(
@@ -801,73 +742,28 @@ impl<T: DeviceRepr, I: DeviceRepr> Batch<'_, T, I> {
         let mut destination = self.input.slice_mut(offset..end);
         Ok(self.stream.memcpy_htod(frames, &mut destination)?)
     }
-}
 
-#[cfg(test)]
-impl Batch<'_> {
-    pub(super) fn upload_f64(
-        &mut self,
-        frames: &(impl HostSlice<f64> + ?Sized),
-        staging: &mut CudaSlice<f64>,
-        cast: &CudaFunction,
-    ) -> Result<(), CudaError> {
-        let len = frames.len();
-        if len == 0
-            || !len.is_multiple_of(self.plan.pixels as usize)
-            || len > self.input.len()
-            || len > staging.len()
-        {
-            return Err(CudaError::InvalidInput(
-                "f64 upload must fit both buffers and cover whole frames".into(),
-            ));
-        }
-        let mut source = staging.slice_mut(..len);
-        self.stream.memcpy_htod(frames, &mut source)?;
-        cast_f64(&self.stream, cast, staging, &mut self.input, len)
-    }
-}
-
-#[cfg(test)]
-impl<T: DeviceRepr, I: DeviceRepr> Batch<'_, T, I> {
     pub(super) fn run(&mut self, kernel: &Kernel<T, I>) -> Result<(), CudaError> {
-        self.run_frames(self.frames, kernel)
-    }
-
-    pub(super) fn run_frames(
-        &mut self,
-        frames: u32,
-        kernel: &Kernel<T, I>,
-    ) -> Result<(), CudaError> {
-        if frames == 0 || frames > self.frames {
-            return Err(CudaError::InvalidInput(
-                "CUDA launch frame count exceeds the allocated batch or is empty".into(),
-            ));
-        }
         if self.errors != kernel.errors {
             return Err(CudaError::InvalidInput(
                 "CUDA kernel and output strides differ".into(),
             ));
         }
-        self.plan
-            .launch(&self.stream, kernel, &self.input, &mut self.output, frames)
+        self.plan.launch(
+            &self.stream,
+            kernel,
+            &self.input,
+            &mut self.output,
+            self.frames,
+        )
     }
 
     pub(super) fn download(
         &self,
         output: &mut (impl HostSlice<f64> + ?Sized),
     ) -> Result<(), CudaError> {
-        self.download_frames(self.frames, output)
-    }
-
-    pub(super) fn download_frames(
-        &self,
-        frames: u32,
-        output: &mut (impl HostSlice<f64> + ?Sized),
-    ) -> Result<(), CudaError> {
-        if frames == 0
-            || frames > self.frames
-            || output.len()
-                != frames as usize * self.plan.bins as usize * (1 + usize::from(self.errors))
+        if output.len()
+            != self.frames as usize * self.plan.bins as usize * (1 + usize::from(self.errors))
         {
             return Err(CudaError::InvalidInput(
                 "host output does not match CUDA batch shape".into(),
@@ -1923,6 +1819,399 @@ pub(super) fn prepare_2d(
     })
 }
 
-pub(super) fn elapsed_ms(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1e3
+/// RAII guard that runs [`settle`] on drop unless disarmed. Declare this
+/// *after* host/pinned/device buffers inside [`guarded`] so Rust's reverse
+/// drop order synchronises the stream before any buffer is freed on error or
+/// panic.
+struct SettleOnDrop<'a> {
+    stream: &'a CudaStream,
+    armed: bool,
+}
+
+impl<'a> SettleOnDrop<'a> {
+    fn new(stream: &'a CudaStream) -> Self {
+        Self {
+            stream,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SettleOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            settle(self.stream);
+        }
+    }
+}
+
+/// Per-repeat batch timings (seconds) returned by [`PaperCudaHarness::time_batch`].
+///
+/// Internal helper for `examples/benchmark_cuda_paper.rs`; not part of the public API.
+#[doc(hidden)]
+pub struct PaperBatchTimings {
+    pub pinned_s: Vec<f64>,
+    pub pageable_s: Vec<f64>,
+    pub kernel_s: Vec<f64>,
+}
+
+/// Internal `f64`-table / `u32`-input runner for `examples/benchmark_cuda_paper.rs`
+/// (invoked by `benchmarks/comparison/gpu_compare.py`).
+///
+/// Not part of the public API.
+#[doc(hidden)]
+pub struct PaperCudaHarness {
+    plan: Plan<f64>,
+    kernel: Kernel<f64, u32>,
+    radial: Vec<f64>,
+    errors: bool,
+    layout_name: &'static str,
+    single_input: Option<CudaSlice<u32>>,
+    single_output: Option<CudaSlice<f64>>,
+}
+
+fn alloc_pinned_zeroed<T: DeviceRepr + ValidAsZeroBits>(
+    context: &Arc<CudaContext>,
+    len: usize,
+) -> Result<PinnedHostSlice<T>, CudaError> {
+    if len == 0 || len > isize::MAX as usize / size_of::<T>() {
+        return Err(CudaError::InvalidInput(
+            "CUDA pinned host allocation is empty or exceeds addressable range".into(),
+        ));
+    }
+    // SAFETY: `T: ValidAsZeroBits`, `len` is validated against `isize::MAX`,
+    // and we zero-initialize all `len` elements before creating any slice.
+    // Flags 0 allocates normal cacheable page-locked host memory.
+    let mut host = unsafe { context.alloc_pinned_with_flags::<T>(len, 0)? };
+    unsafe { host.as_mut_ptr()?.write_bytes(0, len) };
+    Ok(host)
+}
+
+fn checked_batch_elements(
+    per_frame: usize,
+    frames: u32,
+    element_bytes: usize,
+) -> Result<usize, CudaError> {
+    per_frame
+        .checked_mul(frames as usize)
+        .filter(|&len| len > 0 && len <= isize::MAX as usize / element_bytes)
+        .ok_or_else(|| {
+            CudaError::InvalidInput("CUDA batch allocation exceeds the addressable range".into())
+        })
+}
+
+fn sample_seconds(
+    repeats: usize,
+    mut work: impl FnMut() -> Result<(), CudaError>,
+) -> Result<Vec<f64>, CudaError> {
+    let iterations = repeats
+        .checked_add(2)
+        .ok_or_else(|| CudaError::InvalidInput("repeat count overflow".into()))?;
+    let mut times = Vec::with_capacity(repeats);
+    for i in 0..iterations {
+        let start = Instant::now();
+        work()?;
+        if i >= 2 {
+            times.push(start.elapsed().as_secs_f64());
+        }
+    }
+    Ok(times)
+}
+
+impl PaperCudaHarness {
+    pub fn prepare(
+        integrator: &Integrator,
+        shape: (usize, usize),
+        bins: u32,
+        layout: &str,
+        errors: bool,
+    ) -> Result<Self, CudaError> {
+        let layout = Layout::from_name(layout).ok_or_else(|| {
+            CudaError::InvalidInput(format!("invalid paper CUDA layout {layout:?}"))
+        })?;
+        check_configuration(integrator, shape, bins as usize, None)?;
+        let cuda = Cuda::open(0)?;
+        let (plan, radial) = with_table(
+            integrator,
+            shape,
+            bins as usize,
+            InputOrder::Detector,
+            |table| {
+                let plan = cuda.upload(table, [1.0_f64], |weights| Cow::Borrowed(weights))?;
+                Ok((plan, table.radial.clone()))
+            },
+        )?;
+        let kernel = plan.kernel_u32(layout, errors)?;
+        Ok(Self {
+            plan,
+            kernel,
+            radial,
+            errors,
+            layout_name: layout.name(),
+            single_input: None,
+            single_output: None,
+        })
+    }
+
+    pub fn device_name(&self) -> Result<String, CudaError> {
+        guarded(|| Ok(self.plan.cuda.context.name()?))
+    }
+
+    pub fn device_uuid_string(&self) -> Option<String> {
+        let uuid = guarded(|| Ok(self.plan.cuda.context.uuid()?)).ok()?;
+        let bytes = uuid.bytes.map(|b| b as u8);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!(
+            "GPU-{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..],
+        ))
+    }
+
+    pub fn free_memory_bytes(&self) -> Result<usize, CudaError> {
+        guarded(|| Ok(self.plan.cuda.context.mem_get_info()?.0))
+    }
+
+    pub fn layout_name(&self) -> &'static str {
+        self.layout_name
+    }
+
+    pub fn radial(&self) -> &[f64] {
+        &self.radial
+    }
+
+    fn pattern_len(&self) -> usize {
+        self.plan.bins as usize * (1 + usize::from(self.errors))
+    }
+
+    /// Allocates and retains the 1-frame device buffers, integrates `pixels`,
+    /// and returns the resulting pattern. The retained buffers are reused by
+    /// [`Self::time_single_frame`], matching the original paper benchmark's
+    /// setup boundary and memory footprint.
+    pub fn run_first_frame(&mut self, pixels: &[u32]) -> Result<Vec<f64>, CudaError> {
+        let count = self.plan.pixels as usize;
+        let pattern = self.pattern_len();
+        if pixels.len() != count {
+            return Err(CudaError::InvalidInput(
+                "CUDA frame length does not match plan shape".into(),
+            ));
+        }
+        let stream = Arc::clone(&self.plan.cuda.stream);
+        guarded(|| {
+            let mut d_input = stream.alloc_zeros::<u32>(count)?;
+            let mut d_output = stream.alloc_zeros::<f64>(pattern)?;
+            let mut out = vec![0.0; pattern];
+            let mut guard = SettleOnDrop::new(&stream);
+            stream.memcpy_htod(pixels, &mut d_input)?;
+            self.plan
+                .launch(&stream, &self.kernel, &d_input, &mut d_output, 1)?;
+            stream.memcpy_dtoh(&d_output, &mut out)?;
+            stream.synchronize()?;
+            guard.disarm();
+            self.single_input = Some(d_input);
+            self.single_output = Some(d_output);
+            Ok(out)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn time_upload_batch(
+        &self,
+        d_input: &mut CudaSlice<u32>,
+        d_output: &mut CudaSlice<f64>,
+        input: &(impl HostSlice<u32> + ?Sized),
+        pinned_output: &mut PinnedHostSlice<f64>,
+        frames: u32,
+        expected: &[f64],
+        repeats: usize,
+    ) -> Result<Vec<f64>, CudaError> {
+        let stream = &self.plan.cuda.stream;
+        let timings = sample_seconds(repeats, || {
+            stream.memcpy_htod(input, d_input)?;
+            self.plan
+                .launch(stream, &self.kernel, d_input, d_output, frames)?;
+            stream.memcpy_dtoh(d_output, pinned_output)?;
+            stream.synchronize()?;
+            Ok(())
+        })?;
+        if !pinned_output
+            .as_slice()?
+            .chunks_exact(self.pattern_len())
+            .all(|row| row == expected)
+        {
+            return Err(CudaError::Device(
+                "batch CUDA output differed from reference".into(),
+            ));
+        }
+        Ok(timings)
+    }
+
+    pub fn run_u32_frames(&self, frames: &[&[u32]]) -> Result<Vec<f64>, CudaError> {
+        let count = u32::try_from(frames.len())
+            .map_err(|_| CudaError::InvalidInput("CUDA frame count exceeds u32::MAX".into()))?;
+        if count == 0 || count > i32::MAX as u32 / self.plan.bins {
+            return Err(CudaError::InvalidInput(
+                "CUDA batch exceeds the grid limit or is empty".into(),
+            ));
+        }
+        let pixels = self.plan.pixels as usize;
+        if frames.iter().any(|frame| frame.len() != pixels) {
+            return Err(CudaError::InvalidInput(
+                "CUDA frame length does not match plan shape".into(),
+            ));
+        }
+        let input_len = checked_batch_elements(pixels, count, size_of::<u32>())?;
+        let output_len = checked_batch_elements(self.pattern_len(), count, size_of::<f64>())?;
+        let stream = &self.plan.cuda.stream;
+        guarded(|| {
+            let mut d_input = stream.alloc_zeros::<u32>(input_len)?;
+            let mut d_output = stream.alloc_zeros::<f64>(output_len)?;
+            let mut out = vec![0.0; output_len];
+            let mut guard = SettleOnDrop::new(stream);
+            for (index, frame) in frames.iter().enumerate() {
+                let start = index * pixels;
+                let mut dst = d_input.slice_mut(start..start + pixels);
+                stream.memcpy_htod(*frame, &mut dst)?;
+            }
+            self.plan
+                .launch(stream, &self.kernel, &d_input, &mut d_output, count)?;
+            stream.memcpy_dtoh(&d_output, &mut out)?;
+            stream.synchronize()?;
+            guard.disarm();
+            Ok(out)
+        })
+    }
+
+    pub fn time_single_frame(
+        &mut self,
+        pixels: &[u32],
+        frames: u32,
+        expected: &[f64],
+        repeats: usize,
+    ) -> Result<Vec<f64>, CudaError> {
+        let count = self.plan.pixels as usize;
+        let pattern = self.pattern_len();
+        if frames == 0 || pixels.len() != count || expected.len() != pattern {
+            return Err(CudaError::InvalidInput(
+                "invalid frame or expected output length".into(),
+            ));
+        }
+        let output_len = checked_batch_elements(pattern, frames, size_of::<f64>())?;
+        let stream = Arc::clone(&self.plan.cuda.stream);
+        guarded(|| {
+            let d_input = match &mut self.single_input {
+                Some(buf) => buf,
+                slot => slot.insert(stream.alloc_zeros::<u32>(count)?),
+            };
+            let d_output = match &mut self.single_output {
+                Some(buf) => buf,
+                slot => slot.insert(stream.alloc_zeros::<f64>(pattern)?),
+            };
+            let mut single_output = vec![0.0; output_len];
+            let mut guard = SettleOnDrop::new(&stream);
+            let timings = sample_seconds(repeats, || {
+                for row in single_output.chunks_exact_mut(pattern) {
+                    stream.memcpy_htod(pixels, d_input)?;
+                    self.plan
+                        .launch(&stream, &self.kernel, d_input, d_output, 1)?;
+                    stream.memcpy_dtoh(d_output, row)?;
+                    stream.synchronize()?;
+                }
+                Ok(())
+            })?;
+            guard.disarm();
+            if !single_output
+                .chunks_exact(pattern)
+                .all(|row| row == expected)
+            {
+                return Err(CudaError::Device(
+                    "single-frame CUDA output differed from reference".into(),
+                ));
+            }
+            Ok(timings)
+        })
+    }
+
+    pub fn time_batch(
+        &self,
+        pixels: &[u32],
+        frames: u32,
+        expected: &[f64],
+        repeats: usize,
+    ) -> Result<PaperBatchTimings, CudaError> {
+        let count = self.plan.pixels as usize;
+        let pattern = self.pattern_len();
+        if frames == 0
+            || frames > i32::MAX as u32 / self.plan.bins
+            || pixels.len() != count
+            || expected.len() != pattern
+        {
+            return Err(CudaError::InvalidInput(
+                "invalid batch dimensions or expected output length".into(),
+            ));
+        }
+        let input_len = checked_batch_elements(count, frames, size_of::<u32>())?;
+        let output_len = checked_batch_elements(pattern, frames, size_of::<f64>())?;
+        let stream = &self.plan.cuda.stream;
+        let context = &self.plan.cuda.context;
+        guarded(|| {
+            let mut pinned_input = alloc_pinned_zeroed::<u32>(context, input_len)?;
+            for frame in pinned_input.as_mut_slice()?.chunks_exact_mut(count) {
+                frame.copy_from_slice(pixels);
+            }
+            let ordinary = pixels.repeat(frames as usize);
+            let mut pinned_output = alloc_pinned_zeroed::<f64>(context, output_len)?;
+            let mut d_input = stream.alloc_zeros::<u32>(input_len)?;
+            let mut d_output = stream.alloc_zeros::<f64>(output_len)?;
+            let mut guard = SettleOnDrop::new(stream);
+
+            let pinned_s = self.time_upload_batch(
+                &mut d_input,
+                &mut d_output,
+                &pinned_input,
+                &mut pinned_output,
+                frames,
+                expected,
+                repeats,
+            )?;
+            let pageable_s = self.time_upload_batch(
+                &mut d_input,
+                &mut d_output,
+                ordinary.as_slice(),
+                &mut pinned_output,
+                frames,
+                expected,
+                repeats,
+            )?;
+
+            let iterations = repeats
+                .checked_add(2)
+                .ok_or_else(|| CudaError::InvalidInput("repeat count overflow".into()))?;
+            let mut kernel_s = Vec::with_capacity(repeats);
+            for i in 0..iterations {
+                stream.memcpy_htod(&pinned_input, &mut d_input)?;
+                let start = stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                self.plan
+                    .launch(stream, &self.kernel, &d_input, &mut d_output, frames)?;
+                let end = stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+                end.synchronize()?;
+                if i >= 2 {
+                    kernel_s.push(f64::from(start.elapsed_ms(&end)?) / 1e3);
+                }
+            }
+            guard.disarm();
+            Ok(PaperBatchTimings {
+                pinned_s,
+                pageable_s,
+                kernel_s,
+            })
+        })
+    }
 }
