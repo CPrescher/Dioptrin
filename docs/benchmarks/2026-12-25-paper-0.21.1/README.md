@@ -23,10 +23,17 @@ in the result names is the protocol date, not the day a pass ran.
 | Dioptrin | 0.16.0 | 0.21.1 |
 | azint | `4f78cc3b` (1.2.6.dev6) | `c634de11` (upstream master, 10 December 2026) |
 | pyFAI | 2026.9.0 | 2026.9.0, still the newest release |
+| Rust compiler | latest stable at build time | 1.101.0, pinned |
 
 All three computers must run the same commit of this repository.
 `environment.json` in each result directory records it, and `compare.py`
 refuses an installed Dioptrin that does not match the source tree.
+
+**Rust.** `setup.py` builds Dioptrin with this release on all three computers,
+whatever their default toolchain is, and stops if another version answers.
+rustup downloads it if it is missing. To install it beforehand, run
+`rustup toolchain install 1.101.0`. Leave `RUST_TOOLCHAIN` unset on Maxwell. The
+version is recorded as `rustc` in the build record.
 
 **Dioptrin.** 0.20.5 changed the CPU batch kernels and table building, the
 Metal kernels and the CUDA kernels. The later versions up to 0.21.1 mostly restructured

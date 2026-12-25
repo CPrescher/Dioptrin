@@ -18,7 +18,7 @@ import sysconfig
 import uuid
 
 from provenance import digest, source_hashes
-from setup import compiler_environment
+from setup import RUST_TOOLCHAIN, compiler_environment
 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -473,6 +473,8 @@ def build_environment(generation, build_root, rust_toolchain, options=None):
             str(generation / "venv"),
             "--artifacts",
             str(generation / "build"),
+            "--rust-toolchain",
+            rust_toolchain,
             *setup_arguments(options or build_options()),
         ],
         env=env,
@@ -493,7 +495,7 @@ def main():
     )
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--artifacts", type=Path, required=True)
-    parser.add_argument("--rust-toolchain", default="stable")
+    parser.add_argument("--rust-toolchain", default=RUST_TOOLCHAIN)
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument(
         "--azint-fast-math",

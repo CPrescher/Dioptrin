@@ -19,6 +19,8 @@ from provenance import digest, source_hashes
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 AZINT_COMMIT = "c634de11d20ae75bcf9e24b6052c70cdd7c8cbae"
+# Rust release that builds Dioptrin on every benchmark computer.
+RUST_TOOLCHAIN = "1.101.0"
 # Optional, for pyfai-full-opencl; installed only from a binary wheel.
 OPENCL_REQUIREMENT = "pyopencl==2026.1.5"
 
@@ -101,6 +103,32 @@ def compiler_environment(portable=False):
         f" {native}" if not portable else ""
     )
     return env
+
+
+def select_rust(env, toolchain):
+    """Select a rustup toolchain in env and return the output of 'rustc -Vv'.
+
+    rustup installs a missing toolchain itself unless that is turned off. A
+    cargo/rustc from another source ignores RUSTUP_TOOLCHAIN, so a numbered
+    release is checked against the compiler that answers.
+    """
+    env["RUSTUP_TOOLCHAIN"] = toolchain
+    hint = f"install it with rustup: rustup toolchain install {toolchain}"
+    try:
+        version = subprocess.check_output(["rustc", "-Vv"], env=env, text=True)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"Rust {toolchain} is not available; {hint}") from error
+    release = next(
+        (
+            line.partition(":")[2].strip()
+            for line in version.splitlines()
+            if line.startswith("release:")
+        ),
+        "unknown",
+    )
+    if toolchain[:1].isdigit() and release != toolchain:
+        raise RuntimeError(f"Rust {toolchain} is required but rustc is {release}; {hint}")
+    return version
 
 
 def accepts_flag(env, flag):
@@ -206,6 +234,12 @@ def main():
         "Dioptrin, pyFAI, and their build record unchanged",
     )
     parser.add_argument("--pyfai-wheel", type=Path, help="Use a local pyFAI wheel")
+    parser.add_argument(
+        "--rust-toolchain",
+        default=RUST_TOOLCHAIN,
+        help="rustup toolchain that builds Dioptrin (default: %(default)s, the "
+        "release pinned for all benchmark computers)",
+    )
     args = parser.parse_args()
     if args.pyfai_wheel is not None and args.azint_only:
         parser.error("--pyfai-wheel requires a full environment build")
@@ -248,6 +282,8 @@ def main():
             )
     try:
         env = compiler_environment(args.portable)
+        # --azint-only compiles no Rust and keeps the Dioptrin build record.
+        rustc = None if args.azint_only else select_rust(env, args.rust_toolchain)
         with tempfile.TemporaryDirectory(prefix="dioptrin-openmp-") as temporary:
             source = Path(temporary) / "check.cpp"
             executable = Path(temporary) / ("check.exe" if windows else "check")
@@ -393,13 +429,13 @@ def main():
                 flush=True,
             )
         run([python, "-m", "pip", "check"], env=env)
-        for filename, command in (
-            ("python-packages.txt", [python, "-m", "pip", "freeze", "--all"]),
-            ("rustc.txt", ["rustc", "-Vv"]),
-        ):
-            (artifacts / filename).write_text(
-                subprocess.check_output(list(map(str, command)), env=env, text=True)
+        (artifacts / "python-packages.txt").write_text(
+            subprocess.check_output(
+                [str(python), "-m", "pip", "freeze", "--all"], env=env, text=True
             )
+        )
+        if rustc is not None:
+            (artifacts / "rustc.txt").write_text(rustc)
         (artifacts / "cxx.txt").write_text(compiler, encoding="utf-8")
         if args.azint_only:
             # Dioptrin, pyFAI, and their source/binary record are left as built.
@@ -455,6 +491,7 @@ def main():
                     metal=args.with_metal,
                     cargo_features=cargo_features(args.with_cuda, args.with_metal),
                     pyfai_wheel=pyfai_wheel,
+                    rustc=rustc,
                     flags={
                         k: env[k]
                         for k in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "RUSTFLAGS", "CL", "_CL_")
