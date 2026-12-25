@@ -18,7 +18,7 @@ from provenance import digest, source_hashes
 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-AZINT_COMMIT = "4f78cc3b1d8cab67128c9679f55de6340c68f191"
+AZINT_COMMIT = "c634de11d20ae75bcf9e24b6052c70cdd7c8cbae"
 # Optional, for pyfai-full-opencl; installed only from a binary wheel.
 OPENCL_REQUIREMENT = "pyopencl==2026.1.5"
 
