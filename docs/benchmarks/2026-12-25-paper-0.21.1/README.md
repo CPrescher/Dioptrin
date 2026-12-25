@@ -1,0 +1,187 @@
+# Paper benchmark rerun (2026-12-25, Dioptrin 0.21.1)
+
+Protocol for rerunning the paper comparison of Dioptrin, pyFAI and azint with
+Dioptrin 0.21.1 and the newest azint and pyFAI. It replaces the
+[0.16.0 rerun](../2026-11-25-paper-0.16.0/README.md) as the source of the
+paper's numbers. The run scripts are in
+[`benchmarks/comparison/paper-0.21.1/`](../../../benchmarks/comparison/paper-0.21.1/):
+
+| Computer | Script | Start |
+| --- | --- | --- |
+| MacBook (M4 Pro, Metal) | `run-macos.sh` | `bash benchmarks/comparison/paper-0.21.1/run-macos.sh` |
+| Windows (9800X3D, RTX 5070 Ti) | `run-windows.ps1` | `powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.21.1\run-windows.ps1` |
+| Maxwell (EPYC 9475F, H200 NVL) | `submit-maxwell.sh` | `bash benchmarks/comparison/paper-0.21.1/submit-maxwell.sh all` |
+
+All three accept a dry run (`--dry-run`, `-DryRun`) that prints the command
+lines, and a quick installation check (`--quick`, `-Quick`, `quick`). The date
+in the result names is the protocol date, not the day a pass ran.
+
+## Versions
+
+| Library | 0.16.0 rerun | Now |
+| --- | --- | --- |
+| Dioptrin | 0.16.0 | 0.21.1 |
+| azint | `4f78cc3b` (1.2.6.dev6) | `c634de11` (upstream master, 10 December 2026) |
+| pyFAI | 2026.9.0 | 2026.9.0, still the newest release |
+| Rust compiler | latest stable at build time | 1.101.0, pinned |
+
+All three computers must run the same commit of this repository.
+`environment.json` in each result directory records it, and `compare.py`
+refuses an installed Dioptrin that does not match the source tree.
+
+**Rust.** `setup.py` builds Dioptrin with this release on all three computers,
+whatever their default toolchain is, and stops if another version answers.
+rustup downloads it if it is missing. To install it beforehand, run
+`rustup toolchain install 1.101.0`. Leave `RUST_TOOLCHAIN` unset on Maxwell. The
+version is recorded as `rustc` in the build record.
+
+**Dioptrin.** 0.20.5 changed the CPU batch kernels and table building, the
+Metal kernels and the CUDA kernels. The later versions up to 0.21.1 mostly restructured
+that code.
+
+**azint.** The one change to the timed code is that `integrate` no longer clips
+the variance at zero before the square root, which affects rows with
+uncertainties. The 2D sigma is still divided by the normalisation twice, so it
+stays not comparable with the other libraries.
+
+**pyFAI.** The uninitialised scratch buffer in the full-splitting 2D code is
+still in the released version. Maxwell needs the patched wheel again.
+
+## What changed in the passes
+
+Datasets, bins, cakes, subpixels, workers, trials, call paths and GPU precision
+are otherwise those of the [0.16.0 rerun](../2026-11-25-paper-0.16.0/README.md#what-changed-against-the-24-november-runs).
+Two computers differ:
+
+- **Mac:** GPU only (Metal, and pyFAI with OpenCL), plus Dioptrin's CPU at 1
+  and 8 workers as the same-machine reference for the Metal speed-up. The CPU
+  comparison of the three libraries runs on Maxwell. This leaves out the CPU
+  scaling, call-path and azint rows of the earlier Mac runs.
+- **Maxwell:** stock `pyfai-full-opencl` is left out of the primary 2D jobs.
+  All 17 failures of those jobs in the 0.16.0 rerun were this variant. The
+  patched job measures it. The float32 2D job (1 trial) keeps the stock variant.
+
+## Before starting, on every computer
+
+1. Get the commit and check that the tree is clean:
+
+   ```bash
+   git fetch origin
+   git switch <branch with these scripts>   # or main, once merged
+   git pull
+   git status --short                        # must print nothing
+   ```
+
+2. `Cargo.lock` is not tracked. If the build stops with "cannot update the
+   lock file ... because --locked was passed", run:
+
+   ```bash
+   cargo update --offline -p dioptrin
+   ```
+
+3. Rebuild the benchmark environment (machine sections below). This is required
+   even if one exists: both Dioptrin and azint changed. Do not pass
+   `--allow-unverified-build` or `--allow-list-conversion` for paper runs.
+4. Run the quick check and read its result.
+5. Close other programs, including other coding sessions and browsers, keep the
+   computer from sleeping, and leave it alone while it runs.
+
+### Reading the quick check
+
+In `benchmark-results/2026-12-25-<machine>-quick/`:
+
+- `skipped.json` must not list a GPU variant. A missing CUDA, Metal or OpenCL
+  device does not fail the run; it only appears here.
+- `failures.json` may only list 2D rows of stock `pyfai-full`,
+  `pyfai-full-omp` or `pyfai-full-opencl` (the pyFAI bug above). Any other
+  failure is an installation problem. With failures the script or job reports
+  exit status 1.
+
+### Restarting
+
+A pass whose result directory exists is skipped. After an interruption, rename
+or delete the directory of the unfinished pass and start the script again.
+
+## MacBook (M4 Pro + Metal)
+
+```bash
+brew install gcc   # once; azint needs it for OpenMP
+python3 benchmarks/comparison/setup.py --with-metal --with-opencl --azint-fast-math
+bash benchmarks/comparison/paper-0.21.1/run-macos.sh --quick
+caffeinate -i bash benchmarks/comparison/paper-0.21.1/run-macos.sh
+```
+
+| # | Result directory | Contents | Duration (estimate) |
+| --- | --- | --- | --- |
+| 1 | `2026-12-25-macos-gpu-f64` | float64, 1D and 2D, Metal and OpenCL; 3 trials of 3 x 1 s | about 2 h |
+| 2 | `2026-12-25-macos-cpu-reference` | Dioptrin CPU at 1 and 8 workers, 1D and 2D; 3 trials of 3 x 1 s | about 1.5 h |
+| 3 | `2026-12-25-macos-gpu-f32` | float32 inputs, 1D and 2D, Metal and OpenCL; 1 trial | about 0.5 h |
+
+The estimates use the 15 s per case of the 0.16.0 primary pass and the 9 s per
+case of the 24 November GPU rows. Stock `pyfai-full-opencl` can fail single 2D
+cases in the first pass (the pyFAI bug above).
+
+## Windows workstation (RTX 5070 Ti)
+
+Build in a Visual Studio Developer PowerShell; the runs do not need one:
+
+```powershell
+python benchmarks/comparison/setup.py --with-cuda --with-opencl
+powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.21.1\run-windows.ps1 -Quick
+powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.21.1\run-windows.ps1
+```
+
+| # | Result directory | Contents | Duration (0.16.0 rerun) |
+| --- | --- | --- | --- |
+| 1 | `2026-12-25-windows-ablation-paths` | Dioptrin CPU only, call paths; 1 trial | 0.8 h |
+| 2 | `2026-12-25-windows-f64-1d` | primary float64 1D; 3 trials of 3 x 1 s | 3 h |
+| 3 | `2026-12-25-windows-f64-2d` | primary float64 2D; 3 trials of 3 x 1 s | 10 h |
+| 4 | `2026-12-25-windows-f64-1d-smt` | CPU, 1, 12 and 16 workers, `--frames 64`; 1 trial | 0.8 h |
+| 5 | `2026-12-25-windows-f64-2d-smt` | the same in 2D | 1.5 h |
+| 6 | `2026-12-25-windows-f32-1d` | float32 inputs, 1D; 1 trial | 0.7 h |
+| 7 | `2026-12-25-windows-f32-2d` | float32 inputs, 2D; 1 trial | 2.5 h |
+| 8 | `2026-12-25-windows-cuda-f64` | CUDA with `--gpu-precision f64`; 1 trial | 0.1 h |
+
+Pass 3 can exit with status 1 because of stock `pyfai-full-opencl` (3 of 1740
+cases last time). Keep `failures.json` as it is. If single cases are repeated
+with `compare.py --case <case.json>`, record which ones in the run notes.
+
+## Maxwell (EPYC 9475F + H200 NVL)
+
+On a login node, from the root of the checkout:
+
+```bash
+bash benchmarks/comparison/paper-0.21.1/submit-maxwell.sh quick
+# wait for the job; read benchmark-results/2026-12-25-maxwell-quick/ (see above)
+export PYFAI_PATCHED_WHEEL=/path/to/pyfai-2026.9.0-cp311-cp311-linux_x86_64.whl
+bash benchmarks/comparison/paper-0.21.1/submit-maxwell.sh all
+```
+
+The patched wheel from the 0.16.0 rerun can be used again. Without it the
+patched job is skipped, and no 2D pyFAI full-splitting rows are measured.
+Optional settings are described at the top of the script. The new azint pin and
+Dioptrin version give a new environment cache key, so the first job builds a new
+environment by itself.
+
+| Result directory | Contents | `--time` |
+| --- | --- | --- |
+| `2026-12-25-maxwell-quick` | installation check; builds the environment | 0:30 |
+| `2026-12-25-maxwell-f64-1d` | primary float64 1D; 3 trials of 3 x 1 s | 12:00 |
+| `2026-12-25-maxwell-f64-2d-fine` | primary float64 2D, `2000x360` | 12:00 |
+| `2026-12-25-maxwell-f64-2d-coarse` | primary float64 2D, `1000x72` | 12:00 |
+| `2026-12-25-maxwell-f64-2d-pyfai-patched` | patched pyFAI full splitting, both cakes; 3 trials | 12:00 |
+| `2026-12-25-maxwell-ablation-paths` | Dioptrin CPU only, call paths; 1 trial | 4:00 |
+| `2026-12-25-maxwell-f32-1d` | float32 inputs, 1D; 1 trial | 6:00 |
+| `2026-12-25-maxwell-f32-2d` | float32 inputs, 2D; 1 trial | 8:00 |
+| `2026-12-25-maxwell-cuda-f64` | CUDA with `--gpu-precision f64`; 1 trial | 4:00 |
+
+## What to collect
+
+Collect the same files as in the
+[0.16.0 rerun](../2026-11-25-paper-0.16.0/README.md#what-to-collect), with the
+new date and version in their names, and archive them outside Git in a folder
+`2026-12-25-paper-0.21.1/`. Add short run notes for each computer.
+
+## Measured results
+
+Pending.

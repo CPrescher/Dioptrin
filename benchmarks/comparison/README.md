@@ -6,7 +6,7 @@ Maxwell uses the same setup and runner through a small Slurm wrapper.
 
 ## Clone, install, and run
 
-On Linux or macOS, install Python 3.11+, the stable Rust toolchain, Git, and a
+On Linux or macOS, install Python 3.11+, Rust through rustup, Git, and a
 C++17 compiler with OpenMP. Linux distributions normally provide the latter in
 GCC (`g++`). On macOS, use `brew install gcc`; setup selects Homebrew's versioned
 compiler automatically. Set `CC` and `CXX` to override that selection. On Windows,
@@ -32,8 +32,11 @@ mode, builds the pinned upstream azint source, and installs pyFAI. Linux and
 macOS source builds use native CPU flags. Installation needs internet access; do it once
 per machine/checkout, and rerun setup after changing the Dioptrin source. No
 Dioptrin runtime dependencies are changed. Setup records wheels, compiler flags,
-Rust versions, Cargo.lock, and resolved Python packages in the environment's
+the Rust version, Cargo.lock, and resolved Python packages in the environment's
 `build-record/` directory. Don't reuse native wheels on a different CPU model.
+Dioptrin is built with the Rust release pinned as `RUST_TOOLCHAIN` in `setup.py`,
+whatever the default toolchain is. rustup installs it if it is missing, and setup
+stops if another version answers. `--rust-toolchain` selects a different one.
 `setup.py --with-cuda` builds Dioptrin with its `cuda` feature for the
 CUDA rows (see "Dioptrin CUDA"), and `setup.py --with-metal` builds with the
 `metal` feature on macOS for the `dioptrin-*-metal` rows; `build.json` records
@@ -42,9 +45,11 @@ CUDA rows (see "Dioptrin CUDA"), and `setup.py --with-metal` builds with the
 and `--input-dtype {float64,float32}`. For the unified Windows / Maxwell /
 macOS paper replay commands, see
 [docs/benchmarks/2026-11-24-paper-final/README.md](../../docs/benchmarks/2026-11-24-paper-final/README.md).
-For the Dioptrin 0.16.0 rerun, one run script per machine is in
-[paper-0.16.0/](paper-0.16.0/), with the protocol in
-[docs/benchmarks/2026-11-25-paper-0.16.0/README.md](../../docs/benchmarks/2026-11-25-paper-0.16.0/README.md).
+For the current paper rerun with Dioptrin 0.21.1, one run script per machine is in
+[paper-0.21.1/](paper-0.21.1/), with the protocol in
+[docs/benchmarks/2026-12-25-paper-0.21.1/README.md](../../docs/benchmarks/2026-12-25-paper-0.21.1/README.md).
+The earlier 0.16.0 rerun is in [paper-0.16.0/](paper-0.16.0/)
+([protocol](../../docs/benchmarks/2026-11-25-paper-0.16.0/README.md)).
 CI uses `setup.py --portable` to omit native CPU flags, making shared Cargo
 caches safe across runner CPU models. This mode checks functionality rather
 than native CPU performance.
@@ -1015,7 +1020,7 @@ launch is unchanged.
 `allcpu` can be preempted/requeued; every restart writes a new results directory.
 Higher worker counts can require substantial memory for pyFAI full CSR. Optional
 wrapper environment settings are `BUILD_MODULES`, `EXTRA_MODULES`, `PYTHON_BIN`,
-`BUILD_JOBS` (default 8), `RUST_TOOLCHAIN` (stable), `RESULT_ROOT`, `SUITE`
+`BUILD_JOBS` (default 8), `RUST_TOOLCHAIN` (the release pinned in `setup.py`), `RESULT_ROOT`, `SUITE`
 (standard), `CC`, `CXX`, `ENV_CACHE_ROOT`, `REBUILD_ENV=1`, `KEEP_BUILD=1`
 (node-local build tools), `AZINT_FAST_MATH` (default 1), `WITH_OPENCL` (default 0)
 and `WITH_CUDA` (default 0). All three build switches are part of the
