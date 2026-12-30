@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
-Dioptrin 0.21.1 paper rerun on the Windows workstation (RTX 5070 Ti, CUDA).
+Dioptrin 0.22.0 paper rerun on the Windows workstation (RTX 5070 Ti, CUDA).
 
 .DESCRIPTION
-Protocol: docs/benchmarks/2026-12-25-paper-0.21.1/README.md
+Protocol: docs/benchmarks/2026-12-30-paper-0.22.0/README.md
 
 Start from any directory (the script changes to the checkout root itself):
 
-  powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.21.1\run-windows.ps1
-  powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.21.1\run-windows.ps1 -Quick
-  powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.21.1\run-windows.ps1 -DryRun
+  powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.22.0\run-windows.ps1
+  powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.22.0\run-windows.ps1 -Quick
+  powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.22.0\run-windows.ps1 -DryRun
 
 The passes run in order of importance. Each writes its own directory under
 benchmark-results\ and its own <name>.log. A failed pass does not stop the next
@@ -17,7 +17,7 @@ one. A pass whose result directory already exists is skipped (compare.py
 refuses to write into an existing directory), so after an interruption delete
 the unfinished pass's directory and start the script again. Start and exit
 lines with exit codes and time stamps go to the console and to
-benchmark-results\run-windows-0.21.1.log.
+benchmark-results\run-windows-0.22.0.log.
 
 Written for Windows PowerShell 5.1. Same passes and options as the 0.16.0 script,
 which ran on this computer.
@@ -49,7 +49,7 @@ Set-Location -LiteralPath $repo
 $py     = '.venv-benchmark\Scripts\python.exe'
 $cmp    = 'benchmarks/comparison/compare.py'
 $out    = 'benchmark-results'
-$runLog = Join-Path $out 'run-windows-0.21.1.log'
+$runLog = Join-Path $out 'run-windows-0.22.0.log'
 
 $cpu   = @('dioptrin-pixel_split', 'dioptrin-supersampled', 'dioptrin-pyfai_full')
 $cuda  = @('dioptrin-pixel_split-cuda', 'dioptrin-pyfai_full-cuda',
@@ -137,22 +137,22 @@ if ($Quick) {
     # synthetic dataset at 1 and 2 workers. Stock pyfai-full / pyfai-full-omp
     # 2D rows at 2 workers may fail their self-consistency check (known pyFAI
     # bug); see the protocol README for what to look at.
-    Invoke-Pass '2026-12-25-windows-quick' (@('--suite', 'quick', '--dimensions', '1d', '2d') + $cakes + $gpu + @('--variants') + $all1d)
+    Invoke-Pass '2026-12-30-windows-quick' (@('--suite', 'quick', '--dimensions', '1d', '2d') + $cakes + $gpu + @('--variants') + $all1d)
 } else {
     Write-RunLog "=== run-windows.ps1 start $(Get-Stamp)"
     # 1. Call-path ablation, Dioptrin CPU only (suite defaults, 1 trial)
-    Invoke-Pass '2026-12-25-windows-ablation-paths' (@('--dimensions', '1d', '2d', '--dioptrin-1d-path', 'global', 'split', '--dioptrin-2d-path', 'sequential', '--variants') + $cpu)
+    Invoke-Pass '2026-12-30-windows-ablation-paths' (@('--dimensions', '1d', '2d', '--dioptrin-1d-path', 'global', 'split', '--dioptrin-2d-path', 'sequential', '--variants') + $cpu)
     # 2. Primary float64 passes, 1 to 8 workers, 3 trials of 3 x 1 s
-    Invoke-Pass '2026-12-25-windows-f64-1d' (@('--dimensions', '1d') + $long + $gpu + @('--variants') + $all1d)
-    Invoke-Pass '2026-12-25-windows-f64-2d' (@('--dimensions', '2d') + $long + $cakes + $gpu + @('--variants') + $all2d)
+    Invoke-Pass '2026-12-30-windows-f64-1d' (@('--dimensions', '1d') + $long + $gpu + @('--variants') + $all1d)
+    Invoke-Pass '2026-12-30-windows-f64-2d' (@('--dimensions', '2d') + $long + $cakes + $gpu + @('--variants') + $all2d)
     # 3. SMT extension, 12 and 16 workers, 64 frames per call, CPU variants
-    Invoke-Pass '2026-12-25-windows-f64-1d-smt' (@('--dimensions', '1d', '--workers', '1,12,16', '--frames', '64', '--variants') + $cpu1d)
-    Invoke-Pass '2026-12-25-windows-f64-2d-smt' (@('--dimensions', '2d', '--workers', '1,12,16', '--frames', '64') + $cakes + @('--variants') + $cpu2d)
+    Invoke-Pass '2026-12-30-windows-f64-1d-smt' (@('--dimensions', '1d', '--workers', '1,12,16', '--frames', '64', '--variants') + $cpu1d)
+    Invoke-Pass '2026-12-30-windows-f64-2d-smt' (@('--dimensions', '2d', '--workers', '1,12,16', '--frames', '64') + $cakes + @('--variants') + $cpu2d)
     # 4. float32 inputs, 1 to 8 workers
-    Invoke-Pass '2026-12-25-windows-f32-1d' (@('--dimensions', '1d', '--input-dtype', 'float32') + $gpu + @('--variants') + $all1d)
-    Invoke-Pass '2026-12-25-windows-f32-2d' (@('--dimensions', '2d', '--input-dtype', 'float32') + $cakes + $gpu + @('--variants') + $all2d)
+    Invoke-Pass '2026-12-30-windows-f32-1d' (@('--dimensions', '1d', '--input-dtype', 'float32') + $gpu + @('--variants') + $all1d)
+    Invoke-Pass '2026-12-30-windows-f32-2d' (@('--dimensions', '2d', '--input-dtype', 'float32') + $cakes + $gpu + @('--variants') + $all2d)
     # 5. CUDA float64 accumulation
-    Invoke-Pass '2026-12-25-windows-cuda-f64' (@('--dimensions', '1d', '2d', '--workers', '1', '--cuda-device', '0', '--gpu-precision', 'f64') + $cakes + @('--variants') + $cuda)
+    Invoke-Pass '2026-12-30-windows-cuda-f64' (@('--dimensions', '1d', '2d', '--workers', '1', '--cuda-device', '0', '--gpu-precision', 'f64') + $cakes + @('--variants') + $cuda)
 }
 
 if ($DryRun) {

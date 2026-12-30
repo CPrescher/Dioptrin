@@ -45,9 +45,9 @@ CUDA rows (see "Dioptrin CUDA"), and `setup.py --with-metal` builds with the
 and `--input-dtype {float64,float32}`. For the unified Windows / Maxwell /
 macOS paper replay commands, see
 [docs/benchmarks/2026-11-24-paper-final/README.md](../../docs/benchmarks/2026-11-24-paper-final/README.md).
-For the current paper rerun with Dioptrin 0.21.1, one run script per machine is in
-[paper-0.21.1/](paper-0.21.1/), with the protocol in
-[docs/benchmarks/2026-12-25-paper-0.21.1/README.md](../../docs/benchmarks/2026-12-25-paper-0.21.1/README.md).
+For the current paper rerun with Dioptrin 0.22.0, one run script per machine is in
+[paper-0.22.0/](paper-0.22.0/), with the protocol in
+[docs/benchmarks/2026-12-30-paper-0.22.0/README.md](../../docs/benchmarks/2026-12-30-paper-0.22.0/README.md).
 The earlier 0.16.0 rerun is in [paper-0.16.0/](paper-0.16.0/)
 ([protocol](../../docs/benchmarks/2026-11-25-paper-0.16.0/README.md)).
 CI uses `setup.py --portable` to omit native CPU flags, making shared Cargo
@@ -123,8 +123,8 @@ Dataset definitions and timing defaults live in [datasets.json](datasets.json).
 | Suite | Inputs | Default CPU budgets |
 | --- | --- | --- |
 | `quick` | Four distinct generated 96 x 128 images | 1, 2 |
-| `standard` (default) | Bundled real Pilatus1M image; four distinct generated 2048 x 2048 and 3072 x 3072 images | 1, 2, 4, 8 |
-| `extended` | Standard inputs plus four generated 4096 x 4096 images; longer timing and two trials | 1, 2, 4, 8 |
+| `standard` (default) | Bundled real Pilatus1M image; 32 distinct generated 2048 x 2048 and 3072 x 3072 images | 1, 2, 4, 8 |
+| `extended` | Standard inputs plus 32 distinct generated 4096 x 4096 images; longer timing and two trials | 1, 2, 4, 8 |
 
 Synthetic data include narrow powder rings, an amorphous halo, background,
 Poisson fluctuations, module gaps, a beamstop, a tilted detector, and known
@@ -135,7 +135,9 @@ make visible. These are benchmark fixtures, not a full detector/acquisition
 simulation or an independent scientific oracle for the generator's geometry.
 
 Two workloads are reported separately: `repeated` reuses the first image;
-`frames` cycles through the four distinct generated images. Both are preloaded
+`frames` cycles through the distinct generated images: 32 in `standard` and
+`extended`, so that a default call of 32 frames uses each image once, and four in
+`quick`. Up to generator version 1 all suites had four. Both are preloaded
 in-memory integration measurements. The real Pilatus fixture supplies one
 measured image, so it only has a repeated-image row. Synthetic frame generation,
 file decoding, and writing outputs are outside all timing blocks. The distinct

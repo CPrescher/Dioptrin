@@ -1,11 +1,11 @@
 #!/bin/bash
-# Dioptrin 0.21.1 paper rerun on DESY Maxwell (EPYC 9475F + H200 NVL).
-# Protocol: docs/benchmarks/2026-12-25-paper-0.21.1/README.md
+# Dioptrin 0.22.0 paper rerun on DESY Maxwell (EPYC 9475F + H200 NVL).
+# Protocol: docs/benchmarks/2026-12-30-paper-0.22.0/README.md
 #
 # Run on a login node from the root of the Dioptrin checkout:
-#   bash benchmarks/comparison/paper-0.21.1/submit-maxwell.sh quick   # quick check job only
-#   bash benchmarks/comparison/paper-0.21.1/submit-maxwell.sh all     # every job
-#   bash benchmarks/comparison/paper-0.21.1/submit-maxwell.sh all --dry-run
+#   bash benchmarks/comparison/paper-0.22.0/submit-maxwell.sh quick   # quick check job only
+#   bash benchmarks/comparison/paper-0.22.0/submit-maxwell.sh all     # every job
+#   bash benchmarks/comparison/paper-0.22.0/submit-maxwell.sh all --dry-run
 #
 # "all" submits the quick check too unless its result directory already exists,
 # then the nine benchmark jobs. The jobs are independent and may run at the
@@ -17,12 +17,12 @@
 #   CONSTRAINT           node constraint (default: H200&GPUx1)
 #   RESULTS              results root (default: $PWD/benchmark-results)
 #   PYFAI_PATCHED_WHEEL  path to the patched pyFAI 2026.9.0 wheel for the
-#                        2026-12-25-maxwell-f64-2d-pyfai-patched job; when unset
+#                        2026-12-30-maxwell-f64-2d-pyfai-patched job; when unset
 #                        or missing, that job is skipped and the rest submitted.
 #
 # A job whose result directory already exists is skipped (compare.py refuses
 # to write into an existing directory). Submitted job ids are printed and
-# appended to $RESULTS/maxwell/jobs-2026-12-25.txt.
+# appended to $RESULTS/maxwell/jobs-2026-12-30.txt.
 set -euo pipefail
 
 usage() {
@@ -92,7 +92,7 @@ if [[ $dry_run == 0 ]]; then
 else
     echo "# exported to every job: WITH_OPENCL=1 WITH_CUDA=1 AZINT_FAST_MATH=1"
 fi
-JOBLOG=$R/maxwell/jobs-2026-12-25.txt
+JOBLOG=$R/maxwell/jobs-2026-12-30.txt
 
 # submit NAME TIME [VAR=value ...] -- COMPARE-ARGS...
 # compare.py's --output comes after maxwell.sbatch's own --output, so the
@@ -129,10 +129,10 @@ submit() {
     printf '%s %s %s\n' "$id" "$name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$JOBLOG"
 }
 
-if [[ $mode == quick || ! -e $R/2026-12-25-maxwell-quick ]]; then
+if [[ $mode == quick || ! -e $R/2026-12-30-maxwell-quick ]]; then
     # Installation check: every variant on the small synthetic dataset at 1
     # and 2 workers; also builds and caches the environment.
-    submit 2026-12-25-maxwell-quick 00:30:00 -- \
+    submit 2026-12-30-maxwell-quick 00:30:00 -- \
         --suite quick --dimensions 1d 2d "${CAKES[@]}" "${GPU[@]}" --variants "${ALL1D[@]}"
 fi
 if [[ $mode == quick ]]; then
@@ -141,38 +141,38 @@ fi
 
 # Primary float64 jobs (3 trials of 3 x 1 s). submit appends --output after
 # --variants; argparse ends the variant list at the next option.
-submit 2026-12-25-maxwell-f64-1d 12:00:00 -- \
+submit 2026-12-30-maxwell-f64-1d 12:00:00 -- \
     --dimensions 1d "${LONG[@]}" "${GPU[@]}" --variants "${ALL1D[@]}"
-submit 2026-12-25-maxwell-f64-2d-fine 12:00:00 -- \
+submit 2026-12-30-maxwell-f64-2d-fine 12:00:00 -- \
     --dimensions 2d --cakes 2000x360 "${LONG[@]}" "${CAKES[@]}" "${GPU[@]}" --variants "${ALL2D[@]}"
-submit 2026-12-25-maxwell-f64-2d-coarse 12:00:00 -- \
+submit 2026-12-30-maxwell-f64-2d-coarse 12:00:00 -- \
     --dimensions 2d --cakes 1000x72 "${LONG[@]}" "${CAKES[@]}" "${GPU[@]}" --variants "${ALL2D[@]}"
 
 # pyFAI full-splitting cakes with the patched wheel (the stock wheel fails
 # its self-consistency check with more than one worker).
 if [[ -z ${PYFAI_PATCHED_WHEEL:-} ]]; then
-    echo "skip 2026-12-25-maxwell-f64-2d-pyfai-patched: PYFAI_PATCHED_WHEEL is not set"
+    echo "skip 2026-12-30-maxwell-f64-2d-pyfai-patched: PYFAI_PATCHED_WHEEL is not set"
 elif [[ ! -f $PYFAI_PATCHED_WHEEL ]]; then
-    echo "skip 2026-12-25-maxwell-f64-2d-pyfai-patched: $PYFAI_PATCHED_WHEEL not found"
+    echo "skip 2026-12-30-maxwell-f64-2d-pyfai-patched: $PYFAI_PATCHED_WHEEL not found"
 else
     case $PYFAI_PATCHED_WHEEL in
         /*) wheel=$PYFAI_PATCHED_WHEEL ;;
         *) wheel=$PWD/$PYFAI_PATCHED_WHEEL ;;
     esac
-    submit 2026-12-25-maxwell-f64-2d-pyfai-patched 12:00:00 "PYFAI_WHEEL=$wheel" -- \
+    submit 2026-12-30-maxwell-f64-2d-pyfai-patched 12:00:00 "PYFAI_WHEEL=$wheel" -- \
         --dimensions 2d "${LONG[@]}" --opencl-device gpu \
         --variants pyfai-full pyfai-full-omp pyfai-full-opencl
 fi
 
 # Optional passes (suite defaults, 1 trial).
-submit 2026-12-25-maxwell-ablation-paths 04:00:00 -- \
+submit 2026-12-30-maxwell-ablation-paths 04:00:00 -- \
     --dimensions 1d 2d --dioptrin-1d-path global split --dioptrin-2d-path sequential \
     --variants "${CPU[@]}"
-submit 2026-12-25-maxwell-f32-1d 06:00:00 -- \
+submit 2026-12-30-maxwell-f32-1d 06:00:00 -- \
     --dimensions 1d --input-dtype float32 "${GPU[@]}" --variants "${ALL1D[@]}"
-submit 2026-12-25-maxwell-f32-2d 08:00:00 -- \
+submit 2026-12-30-maxwell-f32-2d 08:00:00 -- \
     --dimensions 2d --input-dtype float32 "${CAKES[@]}" "${GPU[@]}" \
     --variants "${ALL2D[@]}" pyfai-full-opencl
-submit 2026-12-25-maxwell-cuda-f64 04:00:00 -- \
+submit 2026-12-30-maxwell-cuda-f64 04:00:00 -- \
     --dimensions 1d 2d --workers 1 --cuda-device 0 --gpu-precision f64 "${CAKES[@]}" \
     --variants "${CUDA[@]}"

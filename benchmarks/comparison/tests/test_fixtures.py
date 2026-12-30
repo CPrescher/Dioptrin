@@ -34,6 +34,16 @@ class FixtureTests(unittest.TestCase):
             self.assertGreater(np.std(frames[0][mask == 0]), 0)
             self.assertGreater(a["masked_pixels"], 0)
 
+    def test_default_calls_use_every_image_once(self):
+        definition = fixtures.manifest()
+        for suite in ("standard", "extended"):
+            for name in definition["suites"][suite]["datasets"]:
+                spec = definition["datasets"][name]
+                if spec["kind"] == "synthetic":
+                    self.assertEqual(
+                        spec["distinct_frames"], definition["suites"][suite]["frames"]
+                    )
+
     def test_lfs_pointer_downloads_once_and_then_works_offline(self):
         payload = b"verified public image bytes"
         spec = dict(
