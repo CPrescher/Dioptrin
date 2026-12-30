@@ -15,9 +15,10 @@
 # Start and exit lines with time stamps go to the terminal and to
 # benchmark-results/run-macos-0.21.1.log.
 #
-# The Mac measures the GPUs only (Metal, and pyFAI with OpenCL), plus Dioptrin's
-# CPU at 1 and 8 workers as the same-machine reference for the Metal speed-up. The CPU
-# comparison of the three libraries runs on Maxwell.
+# The Mac measures the GPUs (Metal, and pyFAI with OpenCL) and the CPU at 1 and
+# 8 workers for all three libraries. CPU scaling is measured on Maxwell. Stock
+# pyfai-full is left out of the 2D CPU pass because of the uninitialised buffer
+# in pyFAI 2026.9.0 (see the protocol).
 # compare.py re-executes itself with -E -s, so calling the venv python without
 # those flags (as here and in that run) gives the same interpreter flags as the
 # Windows script.
@@ -46,6 +47,7 @@ CMP=benchmarks/comparison/compare.py
 OUT=benchmark-results
 RUNLOG=$OUT/run-macos-0.21.1.log
 CPU="dioptrin-pixel_split dioptrin-pyfai_full"
+LIBS="azint azint-cached pyfai-bbox"
 METAL="pyfai-full-opencl dioptrin-pixel_split-metal dioptrin-pyfai_full-metal \
  dioptrin-pixel_split-metal-batch dioptrin-pyfai_full-metal-batch"
 GPU="--opencl-device gpu --metal-device 0 --gpu-precision f32_compensated"
@@ -84,12 +86,12 @@ run() {
     log "=== $name exit $? $(date)"
 }
 
-# Word splitting of $CPU, $METAL, $GPU and $CAKES is intended below.
+# Word splitting of $CPU, $LIBS, $METAL, $GPU and $CAKES is intended below.
 # shellcheck disable=SC2086
 if [[ $quick == 1 ]]; then
     # Installation check (a few minutes): every variant of the passes below on
     # the small synthetic dataset at 1 and 2 workers.
-    run 2026-12-25-macos-quick --suite quick --dimensions 1d 2d $CAKES $GPU --variants $CPU $METAL
+    run 2026-12-25-macos-quick --suite quick --dimensions 1d 2d $CAKES $GPU --variants $CPU $LIBS $METAL
     exit 0
 fi
 
@@ -104,5 +106,10 @@ fi
     # 3. float32 inputs, GPU (suite defaults: 1 trial, 3 x 0.3 s).
     run 2026-12-25-macos-gpu-f32 --dimensions 1d 2d --workers 1 --input-dtype float32 \
         $CAKES $GPU --variants $METAL
+    # 4. and 5. azint and pyFAI on the CPU, same settings as pass 2.
+    run 2026-12-25-macos-cpu-libraries-1d --dimensions 1d --workers 8 --trials 3 --seconds 1.0 \
+        --variants $LIBS pyfai-full
+    run 2026-12-25-macos-cpu-libraries-2d --dimensions 2d --workers 8 --trials 3 --seconds 1.0 \
+        --variants $LIBS
 }
 [[ $dry_run == 1 ]] || log "=== all done $(date)"

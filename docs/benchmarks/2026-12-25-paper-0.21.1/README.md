@@ -53,10 +53,10 @@ Datasets, bins, cakes, subpixels, workers, trials, call paths and GPU precision
 are otherwise those of the [0.16.0 rerun](../2026-11-25-paper-0.16.0/README.md#what-changed-against-the-24-november-runs).
 Two computers differ:
 
-- **Mac:** GPU only (Metal, and pyFAI with OpenCL), plus Dioptrin's CPU at 1
-  and 8 workers as the same-machine reference for the Metal speed-up. The CPU
-  comparison of the three libraries runs on Maxwell. This leaves out the CPU
-  scaling, call-path and azint rows of the earlier Mac runs.
+- **Mac:** GPU (Metal, and pyFAI with OpenCL), and the CPU at 1 and 8 workers
+  for all three libraries. This leaves out the CPU scaling and call-path rows of
+  the earlier Mac runs, which Maxwell measures, and stock `pyfai-full` in 2D on
+  the CPU (the pyFAI bug above).
 - **Maxwell:** stock `pyfai-full-opencl` is left out of the primary 2D jobs.
   All 17 failures of those jobs in the 0.16.0 rerun were this variant. The
   patched job measures it. The float32 2D job (1 trial) keeps the stock variant.
@@ -72,12 +72,16 @@ Two computers differ:
    git status --short                        # must print nothing
    ```
 
-2. `Cargo.lock` is not tracked. If the build stops with "cannot update the
-   lock file ... because --locked was passed", run:
+2. `Cargo.lock` is not tracked, and one left over from an earlier version stops
+   the build with "cannot update the lock file ... because --locked was passed".
+   Move it away; the build then writes a new one and keeps a copy in the build
+   record:
 
    ```bash
-   cargo update --offline -p dioptrin
+   mv Cargo.lock Cargo.lock.old
    ```
+
+   Keep the new file until all passes on that computer are done.
 
 3. Rebuild the benchmark environment (machine sections below). This is required
    even if one exists: both Dioptrin and azint changed. Do not pass
@@ -111,15 +115,16 @@ bash benchmarks/comparison/paper-0.21.1/run-macos.sh --quick
 caffeinate -i bash benchmarks/comparison/paper-0.21.1/run-macos.sh
 ```
 
-| # | Result directory | Contents | Duration (estimate) |
+| # | Result directory | Contents | Duration (measured) |
 | --- | --- | --- | --- |
-| 1 | `2026-12-25-macos-gpu-f64` | float64, 1D and 2D, Metal and OpenCL; 3 trials of 3 x 1 s | about 2 h |
-| 2 | `2026-12-25-macos-cpu-reference` | Dioptrin CPU at 1 and 8 workers, 1D and 2D; 3 trials of 3 x 1 s | about 1.5 h |
-| 3 | `2026-12-25-macos-gpu-f32` | float32 inputs, 1D and 2D, Metal and OpenCL; 1 trial | about 0.5 h |
+| 1 | `2026-12-25-macos-gpu-f64` | float64, 1D and 2D, Metal and OpenCL; 3 trials of 3 x 1 s | 0.6 h |
+| 2 | `2026-12-25-macos-cpu-reference` | Dioptrin CPU at 1 and 8 workers, 1D and 2D; 3 trials of 3 x 1 s | 0.5 h |
+| 3 | `2026-12-25-macos-gpu-f32` | float32 inputs, 1D and 2D, Metal and OpenCL; 1 trial | 0.1 h |
+| 4 | `2026-12-25-macos-cpu-libraries-1d` | azint and pyFAI, CPU at 1 and 8 workers, 1D; 3 trials of 3 x 1 s | 0.6 h |
+| 5 | `2026-12-25-macos-cpu-libraries-2d` | the same in 2D, without `pyfai-full` | 1.1 h |
 
-The estimates use the 15 s per case of the 0.16.0 primary pass and the 9 s per
-case of the 24 November GPU rows. Stock `pyfai-full-opencl` can fail single 2D
-cases in the first pass (the pyFAI bug above).
+Stock `pyfai-full-opencl` can fail single 2D cases in the first pass (the pyFAI
+bug above).
 
 ## Windows workstation (RTX 5070 Ti)
 
@@ -184,4 +189,7 @@ new date and version in their names, and archive them outside Git in a folder
 
 ## Measured results
 
-Pending.
+- **Mac:** measured on 30 December 2026 at commit `14bf86a`, all 620 cases
+  without failures. Passes 4 and 5 were started separately, about 5.5 h after
+  pass 3, with the settings that `run-macos.sh` now contains.
+- **Windows, Maxwell:** pending.
