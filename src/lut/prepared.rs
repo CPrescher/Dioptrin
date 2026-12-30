@@ -3,6 +3,7 @@
 //! Pixel order, f64 weights and each arithmetic policy's reduction order are
 //! preserved. Only column storage and frame-independent normalization change.
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicUsize;
 
 use super::csc::Csc;
 use crate::frame::Pixel;
@@ -10,6 +11,8 @@ use crate::integration::{MaskMode, SparseLayout};
 use rayon::prelude::*;
 
 use super::{IntermediateResult1d, IntermediateResult2d, Lut1d, Lut2d};
+
+mod gathered;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Columns {
@@ -46,6 +49,12 @@ impl Columns {
 trait PixelIndex: Copy + Sync {
     fn pixel(self) -> usize;
 }
+impl PixelIndex for u16 {
+    #[inline(always)]
+    fn pixel(self) -> usize {
+        self as usize
+    }
+}
 impl PixelIndex for u32 {
     #[inline(always)]
     fn pixel(self) -> usize {
@@ -59,6 +68,57 @@ impl PixelIndex for usize {
     }
 }
 
+/// Where the four-frame kernels read pixel values from.
+trait FrameTile: Copy {
+    /// Value of pixel `j` in each of the four frames.
+    ///
+    /// # Safety
+    /// `j` must be within every frame.
+    unsafe fn load(self, j: usize) -> [f64; 4];
+}
+
+/// Four separate frames, addressed by detector pixel.
+struct Separate<'a, P>([&'a [P]; 4]);
+/// Four frames gathered side by side, addressed by strip-local index.
+struct Interleaved<'a, P>(&'a [[P; 4]]);
+
+impl<P> Clone for Separate<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<P> Copy for Separate<'_, P> {}
+impl<P> Clone for Interleaved<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<P> Copy for Interleaved<'_, P> {}
+
+impl<P: Pixel> FrameTile for Separate<'_, P> {
+    #[inline(always)]
+    unsafe fn load(self, j: usize) -> [f64; 4] {
+        let [s0, s1, s2, s3] = self.0;
+        // SAFETY: the caller guarantees `j` is within every frame.
+        unsafe {
+            [
+                s0.get_unchecked(j).to_f64(),
+                s1.get_unchecked(j).to_f64(),
+                s2.get_unchecked(j).to_f64(),
+                s3.get_unchecked(j).to_f64(),
+            ]
+        }
+    }
+}
+impl<P: Pixel> FrameTile for Interleaved<'_, P> {
+    #[inline(always)]
+    unsafe fn load(self, j: usize) -> [f64; 4] {
+        // SAFETY: the caller guarantees `j` is within the gathered buffer.
+        let x = unsafe { self.0.get_unchecked(j) };
+        [x[0].to_f64(), x[1].to_f64(), x[2].to_f64(), x[3].to_f64()]
+    }
+}
+
 pub(crate) struct PreparedCsr {
     pub(crate) row_ptr: Vec<usize>,
     pub(crate) col_idx: Columns,
@@ -68,6 +128,10 @@ pub(crate) struct PreparedCsr {
     mode: MaskMode,
     fixed: OnceLock<Option<Box<PreparedCsr>>>,
     csc: OnceLock<Option<Csc>>,
+    /// Strip-local columns for batches of different frames; geometry only.
+    gathered: OnceLock<Option<gathered::Gathered>>,
+    /// Large frames this table has integrated in batches so far.
+    batch_frames: AtomicUsize,
     fixed_pixels: OnceLock<Vec<u32>>,
     fixed_csc_enabled: bool,
     prefer_csc: bool,
@@ -130,6 +194,8 @@ impl PreparedCsr {
             mode: MaskMode::Fixed,
             fixed: OnceLock::new(),
             csc: OnceLock::new(),
+            gathered: OnceLock::new(),
+            batch_frames: AtomicUsize::new(0),
             fixed_pixels: OnceLock::new(),
             fixed_csc_enabled: false,
             prefer_csc: true,
@@ -514,40 +580,20 @@ impl PreparedCsr {
                 assert_eq!(e.len(), nbins, "output error slice length mismatch");
             }
         }
+        let source = Separate(signals);
         macro_rules! run_strip {
-            ($cols:expr, $weights:expr, $weighted:expr, $row_start:expr, $y:expr, $e:expr) => {{
-                let [y0, y1, y2, y3] = $y;
-                let mut e_opt: Option<[&mut [std::mem::MaybeUninit<f64>]; 4]> = $e;
-                let row_start = $row_start;
-                for local in 0..y0.len() {
-                    let i = row_start + local;
-                    let start = self.row_ptr[i];
-                    let end = self.row_ptr[i + 1];
-                    let (sig, var) = if FAST && VAR {
-                        row_batch4_fast_var::<_, P, $weighted>(start, end, $cols, $weights, signals)
-                    } else {
-                        row_batch4::<_, P, FAST, VAR, $weighted>(
-                            start, end, $cols, $weights, signals,
-                        )
-                    };
-                    let n = cached[i];
-                    let (y0v, e0v) = normalize_bin::<VAR>(sig[0], n, var[0]);
-                    let (y1v, e1v) = normalize_bin::<VAR>(sig[1], n, var[1]);
-                    let (y2v, e2v) = normalize_bin::<VAR>(sig[2], n, var[2]);
-                    let (y3v, e3v) = normalize_bin::<VAR>(sig[3], n, var[3]);
-                    y0[local].write(y0v);
-                    y1[local].write(y1v);
-                    y2[local].write(y2v);
-                    y3[local].write(y3v);
-                    if VAR {
-                        let [e0, e1, e2, e3] = e_opt.as_mut().unwrap();
-                        e0[local].write(e0v);
-                        e1[local].write(e1v);
-                        e2[local].write(e2v);
-                        e3[local].write(e3v);
-                    }
-                }
-            }};
+            ($cols:expr, $weights:expr, $weighted:expr, $row_start:expr, $y:expr, $e:expr) => {
+                tile_rows::<_, _, FAST, VAR, $weighted>(
+                    &self.row_ptr,
+                    $cols,
+                    $weights,
+                    source,
+                    cached,
+                    $row_start,
+                    $y,
+                    $e,
+                )
+            };
         }
         macro_rules! run_rows {
             ($cols:expr, $weights:expr, $weighted:expr) => {{
@@ -1132,6 +1178,27 @@ impl Prepared2d {
         let table = self.csr.fixed_table(mask);
         Some(table.cached_results_batch4::<FAST, VAR, P>(signals, norm, parallel))
     }
+
+    /// Fixed-mask integration of a multiple of four frames through gathered
+    /// strips (see [`gathered`]), bit-identical to `integrate_batch4`. Returns
+    /// `false`, with nothing written, when the four-frame tiles should run
+    /// instead; otherwise every output element is written.
+    pub(crate) fn integrate_frames_gathered<const FAST: bool, const VAR: bool, P: Pixel>(
+        &self,
+        signals: &[&[P]],
+        mask: Option<&[u8]>,
+        norm: &[f64],
+        out_y: Vec<&mut [std::mem::MaybeUninit<f64>]>,
+        out_e: Option<Vec<&mut [std::mem::MaybeUninit<f64>]>>,
+    ) -> bool {
+        if !self.can_batch4(FAST, VAR) {
+            return false;
+        }
+        let table = self.csr.fixed_table(mask);
+        let frame_bytes = signals.first().map_or(0, |s| std::mem::size_of_val(*s));
+        table.should_gather(signals.len(), frame_bytes)
+            && table.gathered_results::<FAST, VAR, P>(signals, norm, out_y, out_e)
+    }
     pub(crate) fn integrate_pixels<const FAST: bool, const VAR: bool, P: Pixel>(
         &self,
         s: &[P],
@@ -1317,38 +1384,79 @@ fn row<
     [reduce(s), reduce(n), reduce(v), reduce(c)]
 }
 
+/// Integrate and normalise the consecutive rows `row_start..` of a four-frame
+/// tile, one output element per row. `cols` index into `source`; the caller
+/// has checked that they are within it.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn tile_rows<I: PixelIndex, S: FrameTile, const FAST: bool, const VAR: bool, const WEIGHT: bool>(
+    row_ptr: &[usize],
+    cols: &[I],
+    weights: &[f64],
+    source: S,
+    cached: &[f64],
+    row_start: usize,
+    [y0, y1, y2, y3]: [&mut [std::mem::MaybeUninit<f64>]; 4],
+    mut errors: Option<[&mut [std::mem::MaybeUninit<f64>]; 4]>,
+) {
+    for local in 0..y0.len() {
+        let i = row_start + local;
+        let start = row_ptr[i];
+        let end = row_ptr[i + 1];
+        let (sig, var) = if FAST && VAR {
+            row_batch4_fast_var::<_, _, WEIGHT>(start, end, cols, weights, source)
+        } else {
+            row_batch4::<_, _, FAST, VAR, WEIGHT>(start, end, cols, weights, source)
+        };
+        let n = cached[i];
+        let (y0v, e0v) = normalize_bin::<VAR>(sig[0], n, var[0]);
+        let (y1v, e1v) = normalize_bin::<VAR>(sig[1], n, var[1]);
+        let (y2v, e2v) = normalize_bin::<VAR>(sig[2], n, var[2]);
+        let (y3v, e3v) = normalize_bin::<VAR>(sig[3], n, var[3]);
+        y0[local].write(y0v);
+        y1[local].write(y1v);
+        y2[local].write(y2v);
+        y3[local].write(y3v);
+        if VAR {
+            let [e0, e1, e2, e3] = errors.as_mut().unwrap();
+            e0[local].write(e0v);
+            e1[local].write(e1v);
+            e2[local].write(e2v);
+            e3[local].write(e3v);
+        }
+    }
+}
+
 /// 4-frame tile for intensity (fast or strict) and strict variance: each
 /// frame with exactly the lanes and reduction order of `row` for the same
 /// `FAST`/`VAR`. Fast math with variance uses `row_batch4_fast_var` instead.
 #[inline(always)]
-fn row_batch4<I: PixelIndex, P: Pixel, const FAST: bool, const VAR: bool, const WEIGHT: bool>(
+fn row_batch4<
+    I: PixelIndex,
+    S: FrameTile,
+    const FAST: bool,
+    const VAR: bool,
+    const WEIGHT: bool,
+>(
     start: usize,
     end: usize,
     cols: &[I],
     weights: &[f64],
-    signals: [&[P]; 4],
+    source: S,
 ) -> ([f64; 4], [f64; 4]) {
     let mut s = [[0.0f64; 4]; 4];
     let mut v = [[0.0f64; 4]; 4];
-    let s0 = signals[0].as_ptr();
-    let s1 = signals[1].as_ptr();
-    let s2 = signals[2].as_ptr();
-    let s3 = signals[3].as_ptr();
     let mut k = start;
     // SAFETY: `PreparedCsr::new` checks row_ptr/weights against col_idx, and
-    // `cached_results_batch4_into` checks all four signal lengths via
-    // `check_pixels`.
+    // the callers of `tile_rows` guarantee that `cols` stay within `source`
+    // (`check_pixels` for separate frames, the strip's pixel list for
+    // gathered ones).
     unsafe {
         macro_rules! visit {
             ($lane:expr, $at:expr) => {{
                 let lane = $lane;
                 let j = cols.get_unchecked($at).pixel();
-                let x = [
-                    (*s0.add(j)).to_f64(),
-                    (*s1.add(j)).to_f64(),
-                    (*s2.add(j)).to_f64(),
-                    (*s3.add(j)).to_f64(),
-                ];
+                let x = source.load(j);
                 if WEIGHT {
                     let w = *weights.get_unchecked($at);
                     for f in 0..4 {
@@ -1428,34 +1536,26 @@ fn row_batch4<I: PixelIndex, P: Pixel, const FAST: bool, const VAR: bool, const 
 /// arithmetic keeps `row_batch4`: one accumulator lane per frame gains
 /// nothing from this layout and measured slower with it on Apple M4.
 #[inline(always)]
-fn row_batch4_fast_var<I: PixelIndex, P: Pixel, const WEIGHT: bool>(
+fn row_batch4_fast_var<I: PixelIndex, S: FrameTile, const WEIGHT: bool>(
     start: usize,
     end: usize,
     cols: &[I],
     weights: &[f64],
-    signals: [&[P]; 4],
+    source: S,
 ) -> ([f64; 4], [f64; 4]) {
     let zero = [0.0f64; 8];
     let (mut a0, mut a1, mut a2, mut a3) = (zero, zero, zero, zero);
-    let s0 = signals[0].as_ptr();
-    let s1 = signals[1].as_ptr();
-    let s2 = signals[2].as_ptr();
-    let s3 = signals[3].as_ptr();
     let mut k = start;
     // SAFETY: `PreparedCsr::new` checks row_ptr/weights against col_idx, and
-    // `cached_results_batch4_into` checks all four signal lengths via
-    // `check_pixels`.
+    // the callers of `tile_rows` guarantee that `cols` stay within `source`
+    // (`check_pixels` for separate frames, the strip's pixel list for
+    // gathered ones).
     unsafe {
         macro_rules! visit {
             ($acc:ident, $at:expr) => {{
                 let at = $at;
                 let j = cols.get_unchecked(at).pixel();
-                let x = [
-                    (*s0.add(j)).to_f64(),
-                    (*s1.add(j)).to_f64(),
-                    (*s2.add(j)).to_f64(),
-                    (*s3.add(j)).to_f64(),
-                ];
+                let x = source.load(j);
                 // `f64::max` allows LLVM's SLP vectorizer to pair variance
                 // accumulators in NEON registers with zero spills on AArch64;
                 // `if x > 0.0 { x } else { 0.0 }` breaks pairing and spills.

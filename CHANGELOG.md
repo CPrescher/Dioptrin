@@ -5,6 +5,17 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Faster CPU `batch2d` / `batch2d_stack` for large frames**: fixed-mask
+  batches over NumPy arrays now gather the pixels of each table strip before
+  integrating four frames at a time. Results are bit-identical. The path is
+  chosen automatically for frames of at least 1 MiB once a lookup table has seen
+  32 batch frames, and adds about a third to that table's memory; calls with
+  `num_workers`/`num_threads` are unchanged.
+
 ## [0.21.1] - 2026-12-18
 
 ### Fixed

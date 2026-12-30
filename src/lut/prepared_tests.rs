@@ -997,3 +997,113 @@ fn parallel_fixed_table_and_normalization_match_serial_bit_for_bit() {
     same(&y_par, &y_ser);
     same(&e_par, &e_ser);
 }
+
+/// Gathered strips against the per-frame path, bit for bit, on a table large
+/// enough for several strips and blocks.
+#[test]
+fn gathered_strips_match_per_frame_bit_for_bit_for_every_pixel_type() {
+    const PIXELS: usize = 40_000;
+    const BINS: usize = 5000;
+    // Row lengths 0..=149, pixels scattered and shared between rows; entry
+    // order within a row is deliberately not ascending.
+    fn table(weighted: bool) -> Prepared2d {
+        let mut row_ptr = vec![0usize];
+        let mut cols = Vec::new();
+        for r in 0..BINS {
+            for k in 0..(r * 37) % 150 {
+                cols.push((r * 7 + k * 7919) % PIXELS);
+            }
+            row_ptr.push(cols.len());
+        }
+        let values = weighted.then(|| {
+            (0..cols.len())
+                .map(|k| 0.1 + (k % 97) as f64 / 97.0)
+                .collect()
+        });
+        Prepared2d {
+            csr: PreparedCsr::new(row_ptr, cols, values),
+            n_tth: 100,
+            n_azimuthal: BINS / 100,
+        }
+    }
+    fn check<P: Pixel>(convert: impl Fn(i32) -> P) {
+        let norm: Vec<f64> = (0..PIXELS).map(|i| 0.5 + (i % 13) as f64 / 13.0).collect();
+        let mask: Vec<u8> = (0..PIXELS).map(|i| u8::from(i % 17 == 0)).collect();
+        let frames: Vec<Vec<P>> = (0..8)
+            .map(|f| {
+                (0..PIXELS)
+                    .map(|i| convert(((i * (31 + 2 * f)) % 1009) as i32 - 5))
+                    .collect()
+            })
+            .collect();
+        let signals: Vec<&[P]> = frames.iter().map(Vec::as_slice).collect();
+        let uninit = |n: usize| vec![vec![std::mem::MaybeUninit::new(f64::NAN); BINS]; n];
+        let read = |v: &[std::mem::MaybeUninit<f64>]| -> Vec<f64> {
+            // SAFETY: created initialised above.
+            v.iter().map(|x| unsafe { x.assume_init() }).collect()
+        };
+        for weighted in [false, true] {
+            for m in [None, Some(mask.as_slice())] {
+                macro_rules! case {
+                    ($fast:literal, $var:literal) => {{
+                        let p = table(weighted);
+                        let (mut y, mut e) = (uninit(8), uninit(8));
+                        assert!(p.fixed_table(m).gathered_results::<$fast, $var, P>(
+                            &signals,
+                            &norm,
+                            y.iter_mut().map(Vec::as_mut_slice).collect(),
+                            $var.then(|| e.iter_mut().map(Vec::as_mut_slice).collect()),
+                        ));
+                        for f in 0..8 {
+                            let (want_y, want_e) =
+                                p.integrate_pixels::<$fast, $var, P>(signals[f], m, &norm);
+                            same(&read(&y[f]), &want_y);
+                            if $var {
+                                same(&read(&e[f]), &want_e);
+                            }
+                        }
+                    }};
+                }
+                case!(true, true);
+                case!(true, false);
+                case!(false, true);
+                case!(false, false);
+            }
+        }
+    }
+    check(|x| x as f64);
+    check(|x| if x == 3 { f64::NAN } else { x as f64 });
+    check(|x| x as f32);
+    check(|x| x);
+    check(|x| (x + 6) as u16);
+    check(|x| (x + 6) as u32);
+}
+
+#[test]
+fn gathering_declines_rows_with_more_pixels_than_u16_can_index() {
+    let n = 65_537;
+    let table = |cols: Vec<usize>| PreparedCsr::new(vec![0, cols.len()], cols, None);
+    let frame = vec![1.0; n];
+    let run = |t: &PreparedCsr| {
+        let mut out = vec![vec![std::mem::MaybeUninit::uninit(); 1]; 4];
+        t.gathered_results::<true, false, f64>(
+            &[frame.as_slice(); 4],
+            &frame,
+            out.iter_mut().map(Vec::as_mut_slice).collect(),
+            None,
+        )
+    };
+    assert!(!run(&table((0..n).collect())));
+    assert!(run(&table((0..n - 1).collect())));
+}
+
+#[test]
+fn gathering_starts_with_large_frames_seen_often_enough() {
+    let table = PreparedCsr::new(vec![0, 1], vec![0], None);
+    let large = 1 << 20;
+    assert!(!table.should_gather(1000, large - 1));
+    assert!(!table.should_gather(28, large));
+    assert!(table.should_gather(4, large));
+    assert!(table.should_gather(4, large));
+    assert!(!table.should_gather(4, large - 1));
+}
