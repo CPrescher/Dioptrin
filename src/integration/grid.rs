@@ -800,6 +800,110 @@ impl Integrator {
         Some((grid.radial_centers(), grid.azimuthal_centers()))
     }
 
+    /// Fixed-mask 2D integration of a whole batch (a multiple of four frames)
+    /// through gathered strips, bit-identical to the four-frame tiles. Returns
+    /// `false`, with nothing written, when the caller should use the tiles
+    /// (`try_integrate2d_batch4*`) instead; otherwise every element of the
+    /// per-frame outputs is written. Parallel over strips on the current Rayon
+    /// pool, so call it outside any loop over frames.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn try_integrate2d_gathered<P: crate::frame::Pixel>(
+        &self,
+        signals: &[&[P]],
+        dim1: usize,
+        dim2: usize,
+        n_radial: usize,
+        n_azimuthal: usize,
+        azimuthal_range: Option<(f64, f64)>,
+        out_y: Vec<&mut [std::mem::MaybeUninit<f64>]>,
+        out_e: Option<Vec<&mut [std::mem::MaybeUninit<f64>]>>,
+    ) -> bool {
+        let Some(len) = dim1.checked_mul(dim2) else {
+            return false;
+        };
+        if n_radial == 0
+            || n_azimuthal == 0
+            || signals.is_empty()
+            || !signals.len().is_multiple_of(4)
+            || self.validate_2d_setup(dim1, dim2, len).is_err()
+            || signals.iter().any(|s| s.len() != len)
+        {
+            return false;
+        }
+        let view = self.for_shape(dim1, dim2);
+        let key = match azimuthal_range {
+            None => self.try_lut2d_key(&view, n_radial, n_azimuthal),
+            Some(range) => self
+                .azimuthal_range_grid(&view, n_radial, n_azimuthal, range)
+                .map(|grid| self.shared_grid_key(grid)),
+        };
+        let Ok(key) = key else {
+            return false;
+        };
+        let norm = view.normalization();
+        let mask = self.mask.as_ref().map(|mask| {
+            mask.assert_compatible(dim1, dim2);
+            mask.data.as_slice()
+        });
+        let lut = view.ensure_lut2d(key);
+        macro_rules! run {
+            ($fast:literal, $var:literal) => {
+                lut.integrate_frames_gathered::<$fast, $var, P>(signals, mask, &norm, out_y, out_e)
+            };
+        }
+        match (self.fast_math, out_e.is_some()) {
+            (true, false) => run!(true, false),
+            (true, true) => run!(true, true),
+            (false, false) => run!(false, false),
+            (false, true) => run!(false, true),
+        }
+    }
+
+    /// [`Self::try_integrate2d_gathered`] into newly allocated vectors.
+    #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn try_integrate2d_gathered_vecs<P: crate::frame::Pixel>(
+        &self,
+        signals: &[&[P]],
+        dim1: usize,
+        dim2: usize,
+        n_radial: usize,
+        n_azimuthal: usize,
+        azimuthal_range: Option<(f64, f64)>,
+        errors: bool,
+    ) -> Option<Vec<(Vec<f64>, Option<Vec<f64>>)>> {
+        let bins = n_radial.checked_mul(n_azimuthal)?;
+        let allocate =
+            |n: usize| -> Vec<Vec<f64>> { (0..n).map(|_| Vec::with_capacity(bins)).collect() };
+        let mut intensity = allocate(signals.len());
+        let mut sigma = allocate(if errors { signals.len() } else { 0 });
+        fn spare(v: &mut [Vec<f64>], bins: usize) -> Vec<&mut [std::mem::MaybeUninit<f64>]> {
+            v.iter_mut()
+                .map(|v| &mut v.spare_capacity_mut()[..bins])
+                .collect()
+        }
+        let out_e = errors.then(|| spare(&mut sigma, bins));
+        if !self.try_integrate2d_gathered(
+            signals,
+            dim1,
+            dim2,
+            n_radial,
+            n_azimuthal,
+            azimuthal_range,
+            spare(&mut intensity, bins),
+            out_e,
+        ) {
+            return None;
+        }
+        // SAFETY: on `true` every element of every output was written.
+        unsafe {
+            for v in intensity.iter_mut().chain(&mut sigma) {
+                v.set_len(bins);
+            }
+        }
+        let mut sigma = sigma.into_iter();
+        Some(intensity.into_iter().map(|y| (y, sigma.next())).collect())
+    }
+
     /// 4-frame SIMD-tiled fixed-mask 2D CSR integration. Returns `None` for
     /// dynamic masks or invalid arguments.
     #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

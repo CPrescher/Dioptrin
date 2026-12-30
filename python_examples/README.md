@@ -107,6 +107,9 @@ CUDA device. Device tests skip unless `dioptrin.cuda_available()`;
 
 **`batch_api_smoke_test.py`** - Quick smoke test for batch API
 
+**`test_batch2d_gathered.py`** - `batch2d` and `batch2d_stack` on enough large
+frames to use gathered strips: matches `integrate2d` bit for bit
+
 **`test_batch2d_arrays.py`** - `batch2d` over lists of NumPy arrays: matches
 `integrate2d`, TIFF paths and `batch2d_iter` for every `num_workers`/`num_threads`
 split; input errors as in `batch1d`

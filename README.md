@@ -524,7 +524,9 @@ call and must not be mutated concurrently. Without `num_workers` and
 parallel; configure the pool before the first integration with
 `set_rayon_threads` or `RAYON_NUM_THREADS`. With either argument,
 `num_workers` frames run at a time, each on its own pool of `num_threads`
-Rayon threads, as for TIFF paths (the missing one resolved the same way). File and asynchronous streaming paths retain ownership of
+Rayon threads, as for TIFF paths (the missing one resolved the same way). For
+`batch2d` over large arrays, leaving both out is usually faster: only then are
+frames integrated four at a time. File and asynchronous streaming paths retain ownership of
 their frame buffers. Standard CSR integrations compute Poisson variance directly
 from each pixel, without a full variance-image temporary. Output arrays are
 allocated for each result. Histogram and azimuthal-spread paths keep their
