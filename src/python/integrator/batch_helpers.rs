@@ -4,6 +4,7 @@ use numpy::{PyReadonlyArray2, PyReadonlyArray3};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::any::Any;
+use std::mem::MaybeUninit;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -180,6 +181,17 @@ fn split4_mut(chunk: &mut [f64], stride: usize) -> [&mut [f64]; 4] {
     let (s1, rest) = rest.split_at_mut(stride);
     let (s2, s3) = rest.split_at_mut(stride);
     [s0, s1, s2, s3]
+}
+
+/// One write-only output slice per frame of `stride` elements.
+fn uninit_frames(out: &mut [f64], stride: usize) -> Vec<&mut [MaybeUninit<f64>]> {
+    out.chunks_exact_mut(stride)
+        .map(|frame| {
+            // SAFETY: same layout, and the integration kernels only ever store
+            // initialised values through these slices.
+            unsafe { &mut *(frame as *mut [f64] as *mut [MaybeUninit<f64>]) }
+        })
+        .collect()
 }
 
 /// Returns `Some((dim1, dim2))` when `frames` is non-empty and all share the same shape.
@@ -560,6 +572,25 @@ impl PyIntegrator {
                 Ok(())
             };
             let (i_tiled, i_tail) = i_slice.split_at_mut(n_tiled * total_bins);
+            let mut e_slice = e_slice;
+            if integrator.try_integrate2d_gathered(
+                &frames[..n_tiled],
+                dim1,
+                dim2,
+                bins.n_radial,
+                bins.n_azimuthal,
+                bins.azimuthal_range,
+                uninit_frames(i_tiled, total_bins),
+                e_slice
+                    .as_deref_mut()
+                    .map(|e| uninit_frames(&mut e[..n_tiled * total_bins], total_bins)),
+            ) {
+                if n_tiled < frames.len() {
+                    let e_tail = e_slice.map(|e| &mut e[n_tiled * total_bins..]);
+                    fill_single(&frames[n_tiled..], i_tail, e_tail)?;
+                }
+                return Ok(());
+            }
             if let Some(e_all) = e_slice {
                 let (e_tiled, e_tail) = e_all.split_at_mut(n_tiled * total_bins);
                 frames[..n_tiled]
@@ -862,6 +893,36 @@ impl PyIntegrator {
                         )
                     });
                     let n_tiled = (frames.len() / 4) * 4;
+                    let signals: Vec<&[P]> = frames[..n_tiled].iter().map(|f| f.0).collect();
+                    if let Some(batch) = integrator.try_integrate2d_gathered_vecs(
+                        &signals,
+                        dim1,
+                        dim2,
+                        bins.n_radial,
+                        bins.n_azimuthal,
+                        bins.azimuthal_range,
+                        bins.errors,
+                    ) {
+                        let mut out: Vec<BatchEntry> = batch
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (intensity, errs))| {
+                                BatchEntry::ok(
+                                    format!("array[{i}]"),
+                                    PyIntegrationResult::from_2d_pixels_output(
+                                        intensity,
+                                        errs,
+                                        az_axes.clone(),
+                                        bins.n_radial,
+                                        bins.n_azimuthal,
+                                        radial.as_deref(),
+                                    ),
+                                )
+                            })
+                            .collect();
+                        out.par_extend((n_tiled..frames.len()).into_par_iter().map(integrate));
+                        return out;
+                    }
                     let mut out: Vec<BatchEntry> = frames[..n_tiled]
                         .par_chunks_exact(4)
                         .enumerate()
