@@ -9,7 +9,7 @@ paper's numbers. The run scripts are in
 | Computer | Script | Start |
 | --- | --- | --- |
 | MacBook (M4 Pro, Metal) | `run-macos.sh` | `bash benchmarks/comparison/paper-0.22.0/run-macos.sh` |
-| Windows (9800X3D, RTX 5070 Ti) | `run-windows.ps1` | `powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.22.0\run-windows.ps1` |
+| Windows (9800X3D, RTX 5070 Ti), not used for the paper | `run-windows.ps1` | `powershell -ExecutionPolicy Bypass -File benchmarks\comparison\paper-0.22.0\run-windows.ps1` |
 | Maxwell (EPYC 9475F, H200 NVL) | `submit-maxwell.sh` | `bash benchmarks/comparison/paper-0.22.0/submit-maxwell.sh all` |
 
 All three accept a dry run (`--dry-run`, `-DryRun`) that prints the command
@@ -134,6 +134,19 @@ caffeinate -i bash benchmarks/comparison/paper-0.22.0/run-macos.sh
 | 4 | `2026-12-30-macos-cpu-libraries-1d` | azint and pyFAI, CPU at 1 and 8 workers, 1D; 3 trials of 3 x 1 s | 0.6 h |
 | 5 | `2026-12-30-macos-cpu-libraries-2d` | the same in 2D, without `pyfai-full` | 1.1 h |
 
+The script does not include 2D `pyfai-full`. It needs a pyFAI wheel with the
+one-line fix described in the
+[0.16.0 rerun](../2026-11-25-paper-0.16.0/README.md#maxwell-epyc-9475f--h200-nvl),
+in its own environment:
+
+```bash
+python3 benchmarks/comparison/setup.py --venv .venv-benchmark-pyfai-patched \
+    --with-metal --with-opencl --azint-fast-math --pyfai-wheel /path/to/patched.whl
+caffeinate -i .venv-benchmark-pyfai-patched/bin/python benchmarks/comparison/compare.py \
+    --output benchmark-results/2026-12-30-macos-cpu-pyfai-patched-2d \
+    --dimensions 2d --workers 8 --trials 3 --seconds 1.0 --variants pyfai-full
+```
+
 Stock `pyfai-full-opencl` can fail single 2D cases in the first pass (the pyFAI
 bug above).
 
@@ -204,11 +217,14 @@ The Mac and Maxwell results are archived outside Git in
 `2026-12-30-paper-0.22.0/`, with run notes for each computer.
 
 - **Mac:** measured on 30 December 2026 at commit `012c753`. All 620 cases
-  completed without failures or skips.
+  completed without failures or skips. 40 more cases, 2D `pyfai-full` on the CPU,
+  followed on 31 December in a separate environment with the patched pyFAI
+  (`2026-12-30-macos-cpu-pyfai-patched-2d`), also without failures or skips. The
+  Dioptrin source was identical.
 - **Maxwell:** measured on 30 and 31 December 2026 at commit `012c753`. All 2660
   cases of the eight jobs completed without failures or skips. The quick check
   failed only in 2D `pyfai-full` and `pyfai-full-omp` cases (the pyFAI bug above).
-- **Windows:** pending.
+- **Windows:** not planned. The paper uses the Mac and Maxwell only.
 
 Dioptrin is faster than azint and pyFAI in every float64 CPU case on both
 computers. Median speed-ups of `dioptrin-pyfai_full` with 8 workers and no
@@ -219,7 +235,7 @@ uncertainties, over all datasets, workloads and cakes:
 | `azint` | 6.7x | 5.8x | 9.5x | 7.6x |
 | `azint-cached` | 3.2x | 2.5x | 6.5x | 4.6x |
 | `pyfai-bbox` | 10.8x | 12.2x | 25.3x | 16.3x |
-| `pyfai-full` | 11.0x | not measured | 26.9x | 16.6x (patched) |
+| `pyfai-full` | 11.0x | 12.8x (patched) | 26.9x | 16.6x (patched) |
 
 When using the numbers:
 
