@@ -200,9 +200,41 @@ new date and version in their names, and archive them outside Git in a folder
 
 ## Measured results
 
-- **All computers:** pending.
-- **Superseded:** the Mac was measured with 0.21.1 at commit `14bf86a` on
-  30 December 2026 (620 cases, no failures, result names `2026-12-25-macos-*`).
-  Those runs used 4 distinct images and the earlier CPU 2D batch code. They are
-  kept in the archive folder `2026-12-25-paper-0.21.1/` and are not used for the
-  paper.
+The Mac and Maxwell results are archived outside Git in
+`2026-12-30-paper-0.22.0/`, with run notes for each computer.
+
+- **Mac:** measured on 30 December 2026 at commit `012c753`. All 620 cases
+  completed without failures or skips.
+- **Maxwell:** measured on 30 and 31 December 2026 at commit `012c753`. All 2660
+  cases of the eight jobs completed without failures or skips. The quick check
+  failed only in 2D `pyfai-full` and `pyfai-full-omp` cases (the pyFAI bug above).
+- **Windows:** pending.
+
+Dioptrin is faster than azint and pyFAI in every float64 CPU case on both
+computers. Median speed-ups of `dioptrin-pyfai_full` with 8 workers and no
+uncertainties, over all datasets, workloads and cakes:
+
+| Compared with | Mac 1D | Mac 2D | Maxwell 1D | Maxwell 2D |
+| --- | --- | --- | --- | --- |
+| `azint` | 6.7x | 5.8x | 9.5x | 7.6x |
+| `azint-cached` | 3.2x | 2.5x | 6.5x | 4.6x |
+| `pyfai-bbox` | 10.8x | 12.2x | 25.3x | 16.3x |
+| `pyfai-full` | 11.0x | not measured | 26.9x | 16.6x (patched) |
+
+When using the numbers:
+
+- Use the medians of the trials. On Maxwell, 78 of the 1110 cases with three
+  trials vary by more than 15 %, up to 52 %. All are azint or pyFAI, mostly
+  `azint-cached` at 4 and 8 workers.
+- Pilatus has one image, which is repeated in every call. On the Mac this makes
+  its `1000x72` cake without uncertainties slower than with 0.21.1. A separate
+  check with 32 different frames of that size was faster than 0.21.1.
+- CUDA rows of the `2000x360` cake with `frames` are 10 to 24 % lower than in the
+  0.16.0 rerun, which used 4 distinct images. The `repeated` rows are not lower.
+  The cause was not investigated.
+
+**Superseded:** the Mac was measured with 0.21.1 at commit `14bf86a` on
+30 December 2026 (620 cases, no failures, result names `2026-12-25-macos-*`).
+Those runs used 4 distinct images and the earlier CPU 2D batch code. They are
+kept in the archive folder `2026-12-25-paper-0.21.1/` and are not used for the
+paper.
