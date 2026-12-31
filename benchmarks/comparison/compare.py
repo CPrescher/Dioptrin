@@ -36,6 +36,7 @@ VARIANTS = (
     "azint",
     "azint-cached",
     "pyfai-full",
+    "pyfai-full-csc",
     "pyfai-bbox",
     "pyfai-full-omp",
     "pyfai-full-opencl",
@@ -93,6 +94,7 @@ THREAD_VARIABLES = (
 # Exact pyFAI (split, algo, impl); fallbacks are rejected.
 PYFAI_METHODS = {
     "pyfai-full": ("full", "csr", "cython"),
+    "pyfai-full-csc": ("full", "csc", "cython"),
     "pyfai-bbox": ("bbox", "csr", "cython"),
     "pyfai-full-omp": ("full", "csr", "cython"),
     "pyfai-full-opencl": ("full", "csr", "opencl"),
@@ -135,6 +137,7 @@ DIOPTRIN_RESULT_CONVERSIONS = ("array", "list")
 # Cross-library pairs in numerical.json besides the dioptrin-pixel_split reference.
 COUNTERPARTS_2D = (
     ("pyfai-full", "dioptrin-pyfai_full"),
+    ("pyfai-full-csc", "pyfai-full"),
     ("pyfai-full-omp", "pyfai-full"),
     ("pyfai-full-opencl", "pyfai-full"),
     ("azint", "dioptrin-supersampled"),
@@ -151,6 +154,7 @@ COUNTERPARTS_2D = (
 # 1D (variant, counterpart) pairs in numerical.json besides the
 # dioptrin-pixel_split reference: GPU rows against their CPU method.
 COUNTERPARTS_1D = (
+    ("pyfai-full-csc", "pyfai-full"),
     ("dioptrin-pixel_split-cuda", "dioptrin-pixel_split"),
     ("dioptrin-pyfai_full-cuda", "dioptrin-pyfai_full"),
     ("dioptrin-pixel_split-cuda-batch", "dioptrin-pixel_split"),
@@ -1443,7 +1447,7 @@ def setup_case(case, rank=None):
                 if not IntegrationMethod.select_method(
                     dim=1,
                     split=method[0],
-                    algo="csr",
+                    algo=method[1],
                     impl=method[2],
                     degradable=False,
                 ):
@@ -2032,7 +2036,7 @@ def setup_case_2d(case, rank=None):
                     )
                 selected, target = method, None
                 if not IntegrationMethod.select_method(
-                    dim=2, split=method[0], algo="csr", impl=method[2], degradable=False
+                    dim=2, split=method[0], algo=method[1], impl=method[2], degradable=False
                 ):
                     raise RuntimeError(
                         f"Requested exact pyFAI 2D method unavailable: {method}"
