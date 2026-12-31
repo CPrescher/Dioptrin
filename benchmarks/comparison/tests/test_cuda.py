@@ -187,7 +187,10 @@ class CudaVariantTests(unittest.TestCase):
         )
         self.assertEqual(
             VARIANTS,
-            DEFAULT_VARIANTS + tuple(CUDA_VARIANTS) + tuple(compare.METAL_VARIANTS),
+            DEFAULT_VARIANTS
+            + tuple(CUDA_VARIANTS)
+            + tuple(compare.METAL_VARIANTS)
+            + compare.PYFAI_CSC_VARIANTS,
         )
         with (
             patch.object(sys, "argv", ["compare.py", "--list-datasets"]),
