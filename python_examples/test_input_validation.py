@@ -475,6 +475,25 @@ class MultiIntegratorMixedInputTests(unittest.TestCase):
                 paths.intensity, multi.integrate1d([IMAGE, IMAGE], 20).intensity)
 
 
+class SupersampledDefaultTests(unittest.TestCase):
+    """Without n_ss every entry point uses 10 x 10 points per pixel."""
+
+    def test_default_is_ten_points_per_edge(self):
+        image = (np.arange(64 * 96, dtype=np.float64) % 97 + 1).reshape(64, 96)
+
+        def pattern(integrator):
+            return np.array(integrator.integrate1d(image, 200).intensity)
+
+        ten = dioptrin.Integrator.from_poni_dict(PONI, method="supersampled", n_ss=10)
+        five = dioptrin.Integrator.from_poni_dict(PONI, method="supersampled", n_ss=5)
+        self.assertFalse(np.array_equal(pattern(five), pattern(ten)))
+        np.testing.assert_array_equal(
+            pattern(dioptrin.Integrator.from_poni_dict(PONI, method="supersampled")), pattern(ten))
+        changed = dioptrin.Integrator.from_poni_dict(PONI)
+        changed.set_method("supersampled")
+        np.testing.assert_array_equal(pattern(changed), pattern(ten))
+
+
 class ArgumentValidationTests(unittest.TestCase):
     """Item 4: arguments that core would panic on (or misuse) are rejected."""
 
