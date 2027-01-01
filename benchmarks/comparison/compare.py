@@ -40,6 +40,8 @@ VARIANTS = (
     "pyfai-full-omp",
     "pyfai-full-opencl",
 )
+# pyFAI full splitting with its CSC engine, to compare with the CSR rows (opt-in).
+PYFAI_CSC_VARIANTS = ("pyfai-full-csc",)
 # Dioptrin's CUDA 1D/2D plans (Integrator.prepare_cuda1d / prepare_cuda2d):
 # (method, call). "frame" submits one frame per public call, like pyFAI's
 # OpenCL engine; "batch" uses the plan's multi-frame batch1d / batch2d.
@@ -71,11 +73,11 @@ GPU_AGREEMENT_TOLERANCES = {
 }
 CUDA_NO_API = "installed dioptrin has no CUDA API"
 METAL_NO_API = "installed dioptrin has no Metal API"
-# The default variant list; the CUDA/Metal rows are opt-in (--variants), so a
-# default run never initialises a GPU device.
+# The default variant list; the CUDA/Metal and pyFAI CSC rows are opt-in
+# (--variants), so a default run never initialises a GPU device.
 DEFAULT_VARIANTS = VARIANTS
 # Every selectable variant.
-VARIANTS += tuple(CUDA_VARIANTS) + tuple(METAL_VARIANTS)
+VARIANTS += tuple(CUDA_VARIANTS) + tuple(METAL_VARIANTS) + PYFAI_CSC_VARIANTS
 # The GPU probe (device initialisation) runs in its own child process; a crash,
 # signal or a child running longer than this marks the backend unavailable.
 CUDA_PROBE_TIMEOUT_S = 600
@@ -93,6 +95,7 @@ THREAD_VARIABLES = (
 # Exact pyFAI (split, algo, impl); fallbacks are rejected.
 PYFAI_METHODS = {
     "pyfai-full": ("full", "csr", "cython"),
+    "pyfai-full-csc": ("full", "csc", "cython"),
     "pyfai-bbox": ("bbox", "csr", "cython"),
     "pyfai-full-omp": ("full", "csr", "cython"),
     "pyfai-full-opencl": ("full", "csr", "opencl"),
@@ -135,6 +138,7 @@ DIOPTRIN_RESULT_CONVERSIONS = ("array", "list")
 # Cross-library pairs in numerical.json besides the dioptrin-pixel_split reference.
 COUNTERPARTS_2D = (
     ("pyfai-full", "dioptrin-pyfai_full"),
+    ("pyfai-full-csc", "pyfai-full"),
     ("pyfai-full-omp", "pyfai-full"),
     ("pyfai-full-opencl", "pyfai-full"),
     ("azint", "dioptrin-supersampled"),
@@ -151,6 +155,7 @@ COUNTERPARTS_2D = (
 # 1D (variant, counterpart) pairs in numerical.json besides the
 # dioptrin-pixel_split reference: GPU rows against their CPU method.
 COUNTERPARTS_1D = (
+    ("pyfai-full-csc", "pyfai-full"),
     ("dioptrin-pixel_split-cuda", "dioptrin-pixel_split"),
     ("dioptrin-pyfai_full-cuda", "dioptrin-pyfai_full"),
     ("dioptrin-pixel_split-cuda-batch", "dioptrin-pixel_split"),
@@ -1443,7 +1448,7 @@ def setup_case(case, rank=None):
                 if not IntegrationMethod.select_method(
                     dim=1,
                     split=method[0],
-                    algo="csr",
+                    algo=method[1],
                     impl=method[2],
                     degradable=False,
                 ):
@@ -2032,7 +2037,7 @@ def setup_case_2d(case, rank=None):
                     )
                 selected, target = method, None
                 if not IntegrationMethod.select_method(
-                    dim=2, split=method[0], algo="csr", impl=method[2], degradable=False
+                    dim=2, split=method[0], algo=method[1], impl=method[2], degradable=False
                 ):
                     raise RuntimeError(
                         f"Requested exact pyFAI 2D method unavailable: {method}"
@@ -3627,7 +3632,7 @@ def main():
         nargs="+",
         choices=VARIANTS,
         default=list(DEFAULT_VARIANTS),
-        help="Default: every variant except the opt-in dioptrin-*-cuda / -metal rows",
+        help="Default: every variant except the opt-in dioptrin-*-cuda / -metal and pyfai-full-csc rows",
     )
     parser.add_argument("--bins", type=int)
     parser.add_argument("--frames", type=int)

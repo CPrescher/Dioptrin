@@ -249,4 +249,7 @@ rebuilt from them.
 
 ## Measured results
 
-Pending.
+Completed on all three computers between 25 and 27 November 2026 and archived
+outside Git. The primary Mac pass was stopped during its third trial, so most of
+its rows have two trials. The paper uses the
+[0.22.0 rerun](../2026-12-30-paper-0.22.0/README.md) instead.

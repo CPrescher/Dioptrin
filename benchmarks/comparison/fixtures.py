@@ -109,7 +109,9 @@ def synthetic(spec, directory):
     )
     for index in range(len(stack)):
         rng = np.random.Generator(np.random.PCG64(spec["seed"] + index))
-        stack[index] = rng.poisson(profile * (1 + 0.025 * index))
+        # Four brightness steps, repeated, so long series do not drift; the seed
+        # alone makes every frame different.
+        stack[index] = rng.poisson(profile * (1 + 0.025 * (index % 4)))
         stack[index][mask != 0] = 0
     stack.flush()
     return ai, mask, stack, 3, {}, {}

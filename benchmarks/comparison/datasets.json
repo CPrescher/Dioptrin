@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generator_version": 1,
+  "generator_version": 2,
   "suites": {
     "quick": {
       "datasets": [
@@ -85,7 +85,7 @@
       "distance_m": 0.16,
       "n_splitting": 5,
       "seed": 142027,
-      "distinct_frames": 4
+      "distinct_frames": 32
     },
     "synthetic-9m": {
       "kind": "synthetic",
@@ -97,7 +97,7 @@
       "distance_m": 0.23,
       "n_splitting": 5,
       "seed": 142028,
-      "distinct_frames": 4
+      "distinct_frames": 32
     },
     "synthetic-16m": {
       "kind": "synthetic",
@@ -109,7 +109,7 @@
       "distance_m": 0.3,
       "n_splitting": 5,
       "seed": 142029,
-      "distinct_frames": 4
+      "distinct_frames": 32
     },
     "eiger": {
       "kind": "local",

@@ -67,7 +67,11 @@ git status --short > "$result_dir/source-status.txt"
 # Cargo output remain node-local and are installed only on a cache miss.
 cache_args=(--cache-root "${ENV_CACHE_ROOT:-$repo_dir/.benchmark-environments}"
     --build-root "$build_dir" --artifacts "$result_dir/build"
-    --receipt "$result_dir/environment.json" --rust-toolchain "${RUST_TOOLCHAIN:-stable}")
+    --receipt "$result_dir/environment.json")
+# Without RUST_TOOLCHAIN the release pinned in setup.py is used.
+if [[ -n ${RUST_TOOLCHAIN:-} ]]; then
+    cache_args+=(--rust-toolchain "$RUST_TOOLCHAIN")
+fi
 if [[ ${REBUILD_ENV:-0} == 1 ]]; then
     cache_args+=(--rebuild)
 fi
