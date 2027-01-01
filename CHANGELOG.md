@@ -5,6 +5,19 @@ All notable changes to Dioptrin are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Behaviour change:** the Python `supersampled` method uses `n_ss=10` instead
+  of 5 when `n_ss` is not given (`Integrator`, `from_poni_dict`, `set_method`).
+  Against 61 x 61 points per pixel on the CeO2 Pilatus 1M image, the relative L2
+  difference falls from 0.85 % to 0.35 % for a pattern of 2000 bins and from
+  5.3 % to 2.0 % for a 1000 x 360 cake. Building the table takes longer (71 to
+  214 ms for that cake on an Apple M4 Pro); integration speed hardly changes.
+  Pass `n_ss=5` for the previous results. The default method, `pixel_split`, is
+  not affected and remains more accurate than either.
+
 ## [0.22.0] - 2026-12-30
 
 ### Changed

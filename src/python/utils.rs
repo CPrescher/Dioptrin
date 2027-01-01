@@ -46,13 +46,16 @@ pub enum StackImageInput<'p> {
     ListI32(Vec<PyReadonlyArray2<'p, i32>>),
 }
 
+/// Points per pixel edge of the supersampled method when `n_ss` is not given.
+const DEFAULT_N_SS: usize = 10;
+
 pub fn parse_method(method: Option<&str>, n_ss: Option<usize>) -> Result<IntegrationMethod, PyErr> {
     match method.unwrap_or("pixel_split").to_lowercase().as_str() {
         "pixel_split" | "pixelsplit" | "ps" | "pixelsplitting" => Ok(IntegrationMethod::PixelSplit),
         "pyfai_full" | "pyfai" => Ok(IntegrationMethod::PyfaiFull),
         "counting" | "count" => Ok(IntegrationMethod::Counting),
         "supersampled" | "supersample" | "ss" => {
-            let n_ss = n_ss.unwrap_or(5);
+            let n_ss = n_ss.unwrap_or(DEFAULT_N_SS);
             if n_ss == 0 {
                 return Err(PyValueError::new_err("n_ss must be positive"));
             }

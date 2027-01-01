@@ -403,6 +403,7 @@ integrator = dioptrin.Integrator(
     polarization_factor=0.99,  # optional
     unit="2th_deg"             # "2th_rad", "2th_deg", "q_A^-1", or "q_nm^-1"
 )
+# "supersampled" takes n_ss x n_ss points per pixel (n_ss=10 by default)
 
 # 1D integration from TIFF file
 result = integrator.integrate1d("pattern.tif", n_points=1000)
@@ -450,7 +451,7 @@ An optional `radial_range=(min, max)` (Rust: `with_radial_range`) fixes the radi
 
 ```python
 integrator = dioptrin.Integrator(
-    "calibration.poni", method="supersampled", n_ss=5  # fast_math=True by default
+    "calibration.poni", method="supersampled", n_ss=10  # fast_math=True by default
 )
 result = integrator.integrate1d(data, 2000, errors=True)
 integrator.set_fast_math(False)  # select strict accumulation

@@ -203,7 +203,7 @@ impl PyIntegrator {
     /// * `polarization_factor` - Optional polarization factor P in [-1, 1]: +1 fully
     ///   polarised along the horizontal axis (chi = 0, detector dim2; the usual
     ///   synchrotron case, typically 0.95-0.99), -1 vertical, 0 unpolarised
-    /// * `n_ss` - Number of subpixels per pixel for supersampled method (default: 5)
+    /// * `n_ss` - Sample points per pixel edge (`n_ss` x `n_ss` per pixel) for the supersampled method (default: 10)
     /// * `unit` - Radial unit: "2th_rad" (default), "2th_deg", "q_A^-1", or "q_nm^-1"
     /// * `radial_range` - Optional explicit (min, max) radial bin range in `unit`.
     ///
@@ -266,7 +266,7 @@ impl PyIntegrator {
     /// * `polarization_factor` - Optional polarization factor P in [-1, 1]: +1 fully
     ///   polarised along the horizontal axis (chi = 0, detector dim2; the usual
     ///   synchrotron case, typically 0.95-0.99), -1 vertical, 0 unpolarised
-    /// * `n_ss` - Number of subpixels per pixel for supersampled method (default: 5)
+    /// * `n_ss` - Sample points per pixel edge (`n_ss` x `n_ss` per pixel) for the supersampled method (default: 10)
     /// * `unit` - Radial unit: "2th_rad" (default), "2th_deg", "q_A^-1", or "q_nm^-1"
     /// * `radial_range` - Optional explicit (min, max) radial bin range in `unit`.
     ///
@@ -690,7 +690,7 @@ impl PyIntegrator {
     /// # Arguments
     ///
     /// * `method` - Integration method name
-    /// * `n_ss` - Number of subpixels per pixel for supersampled method (required if method is "supersampled")
+    /// * `n_ss` - Sample points per pixel edge (`n_ss` x `n_ss` per pixel) for the supersampled method (default: 10)
     ///
     /// # Raises
     ///
