@@ -11,7 +11,8 @@
 # benchmark-results/ and its own <name>.log. A pass whose result directory
 # already exists is skipped (compare.py refuses to write into an existing
 # directory), so after an interruption delete the unfinished pass's directory
-# and start the script again. A failed pass does not stop the next one.
+# and start the script again. A failed pass does not stop the next one, but the
+# script then exits with 1 and names the failed passes.
 # Start and exit lines with time stamps go to the terminal and to
 # benchmark-results/run-macos-0.22.0.log.
 #
@@ -65,13 +66,15 @@ if [[ ! -x $PY ]]; then
 fi
 [[ $dry_run == 1 ]] || mkdir -p "$OUT"
 
+failed=()
+
 log() {
     echo "$*"
     [[ $dry_run == 1 ]] || echo "$*" >> "$RUNLOG"
 }
 
 run() {
-    local name=$1
+    local name=$1 code
     shift
     if [[ $dry_run == 1 ]]; then
         echo "$PY $CMP --output $OUT/$name $* > $OUT/$name.log 2>&1"
@@ -83,16 +86,27 @@ run() {
     fi
     log "=== $name start $(date)"
     "$PY" "$CMP" --output "$OUT/$name" "$@" > "$OUT/$name.log" 2>&1
-    log "=== $name exit $? $(date)"
+    code=$?
+    log "=== $name exit $code $(date)"
+    [[ $code == 0 ]] || failed+=("$name (exit $code)")
+}
+
+finish() {
+    if [[ ${#failed[@]} -gt 0 ]]; then
+        log "=== FAILED: $(printf '%s; ' "${failed[@]}")see the logs in $OUT"
+        exit 1
+    fi
+    exit 0
 }
 
 # Word splitting of $CPU, $LIBS, $METAL, $GPU and $CAKES is intended below.
 # shellcheck disable=SC2086
 if [[ $quick == 1 ]]; then
     # Installation check (a few minutes): every variant of the passes below on
-    # the small synthetic dataset at 1 and 2 workers.
-    run 2026-12-30-macos-quick --suite quick --dimensions 1d 2d $CAKES $GPU --variants $CPU $LIBS $METAL
-    exit 0
+    # the small synthetic dataset at 1 and 2 workers. Stock pyfai-full runs in 1D only.
+    run 2026-12-30-macos-quick-1d --suite quick --dimensions 1d $GPU --variants $CPU $LIBS pyfai-full $METAL
+    run 2026-12-30-macos-quick-2d --suite quick --dimensions 2d $CAKES $GPU --variants $CPU $LIBS $METAL
+    finish
 fi
 
 # shellcheck disable=SC2086
@@ -113,3 +127,4 @@ fi
         --variants $LIBS
 }
 [[ $dry_run == 1 ]] || log "=== all done $(date)"
+finish
